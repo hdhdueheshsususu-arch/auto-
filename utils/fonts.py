@@ -115,7 +115,7 @@ def settings_text(group_title: str, settings: dict) -> str:
         f"{fmt('All changes apply directly to this group.')}</blockquote>\n\n"
         f"<b>◈</b>  {fmt('Auto Clean')}: <b>{fmt(clean_state)}</b> · <code>{settings['clean_interval']} min</code>\n"
         f"<b>◈</b>  {fmt('Auto Announcement')}: <b>{fmt(ann_state)}</b> · <code>{settings['announce_interval']} min</code>\n"
-        f"<b>◈</b>  {fmt('Broadcast Protection')}: <b>{fmt('Always Protected')}</b>\n"
+        f"<b>◈</b>  {fmt('Broadcast Mode')}: <b>{fmt('Auto-Replace Old On New')}</b>\n"
         f"<b>◈</b>  {fmt('Saved Notice')}: <i>{escape(saved_label)}</i>\n\n"
         f"<i>{fmt('Tap Set Announcement to type your message in DM.')}</i>"
     )

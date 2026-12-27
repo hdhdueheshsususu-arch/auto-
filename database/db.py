@@ -231,6 +231,16 @@ async def protect_message(chat_id: int, message_id: int) -> None:
         await db.commit()
 
 
+async def unprotect_message(chat_id: int, message_id: int) -> None:
+    """Remove protection when a newer group broadcast replaces an older one."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "DELETE FROM protected_messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+        await db.commit()
+
+
 async def is_message_protected(chat_id: int, message_id: int) -> bool:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cur = await db.execute(

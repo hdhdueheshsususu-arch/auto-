@@ -228,21 +228,19 @@ async def cb_ann_send_now(call: CallbackQuery) -> None:
         return
     group = await get_group(chat_id)
     body = (group.get("announce_text") or "").strip() if group else ""
+    prev_msg_id = int(group.get("last_announce_msg_id") or group.get("last_announcement_id") or 0) if group else 0
     try:
         me = await call.bot.get_me()
-        from database.db import protect_message
         from utils.fonts import announcement_keyboard
-        from utils.scheduler import send_group_announcement_banner
-        sent = await send_group_announcement_banner(
+        from utils.scheduler import post_group_announcement_replace_old
+        await post_group_announcement_replace_old(
             bot=call.bot,
             chat_id=chat_id,
             caption=announcement_text(body),
             reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
+            prev_msg_id=prev_msg_id,
         )
-        await protect_message(chat_id, sent.message_id)
-        await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
-        await update_group_field(chat_id, "last_announce_at", int(time.time()))
-        await call.answer("Animated banner sent with Surprise button!", show_alert=True)
+        await call.answer("Sent & old broadcast replaced!", show_alert=True)
     except Exception as exc:
         await call.answer(f"Send failed: {str(exc)[:60]}", show_alert=True)
 

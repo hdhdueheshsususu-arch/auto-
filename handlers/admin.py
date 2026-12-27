@@ -71,17 +71,16 @@ async def cmd_announce_now(message: Message) -> None:
         return
     group = await ensure_group(message.chat.id, message.chat.title or "Group")
     body = (group.get("announce_text") or "").strip()
+    prev_msg_id = int(group.get("last_announce_msg_id") or group.get("last_announcement_id") or 0)
     me = await message.bot.get_me()
-    from utils.scheduler import send_group_announcement_banner
-    sent = await send_group_announcement_banner(
+    from utils.scheduler import post_group_announcement_replace_old
+    await post_group_announcement_replace_old(
         bot=message.bot,
         chat_id=message.chat.id,
         caption=announcement_text(body),
         reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
+        prev_msg_id=prev_msg_id,
     )
-    await protect_message(message.chat.id, sent.message_id)
-    await update_group_field(message.chat.id, "last_announce_msg_id", sent.message_id)
-    await update_group_field(message.chat.id, "last_announce_at", int(time.time()))
 
 
 @router.message(Command("clearannounce"))
