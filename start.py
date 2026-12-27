@@ -1,16 +1,15 @@
 import os
 
 from aiogram import F, Router
+from aiogram.enums import ChatMemberStatus
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import CallbackQuery, ChatMemberUpdated, FSInputFile, Message
 
-from config import BANNER_FILE_ID, BANNER_PATH, BOT_USERNAME, OMDB_API_KEY
-from database.db import ensure_group, upsert_user
+from config import BANNER_FILE_ID, BANNER_PATH, BOT_USERNAME
+from database.db import delete_group, ensure_group, upsert_user
 from utils.fonts import (
     back_keyboard,
     help_text,
-    settings_keyboard,
-    settings_text,
     start_keyboard,
     welcome_caption,
 )
@@ -24,7 +23,6 @@ async def send_welcome(message: Message) -> None:
     caption = welcome_caption()
     kb = start_keyboard(username)
 
-    # 1. Fastest: cached Telegram file_id for your animated GIF
     if BANNER_FILE_ID:
         try:
             await message.answer_animation(
@@ -36,7 +34,6 @@ async def send_welcome(message: Message) -> None:
         except Exception:
             pass
 
-    # 2. Local exported animated GIF / MP4 banner
     if BANNER_PATH and os.path.exists(BANNER_PATH):
         try:
             await message.answer_animation(
@@ -48,8 +45,19 @@ async def send_welcome(message: Message) -> None:
         except Exception:
             pass
 
-    # 3. Clean text fallback if banner file isn't added yet
     await message.answer(caption, reply_markup=kb)
+
+
+@router.my_chat_member()
+async def on_bot_membership_change(event: ChatMemberUpdated) -> None:
+    """Auto-register groups when the bot is added so they appear in DM Select Your Group."""
+    if event.chat.type not in ("group", "supergroup"):
+        return
+    new_status = event.new_chat_member.status
+    if new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR):
+        await ensure_group(event.chat.id, event.chat.title or "Group")
+    elif new_status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
+        await delete_group(event.chat.id)
 
 
 @router.message(CommandStart())
@@ -87,19 +95,6 @@ async def cb_home(call: CallbackQuery) -> None:
 async def cb_help(call: CallbackQuery) -> None:
     text = help_text()
     kb = back_keyboard(show_settings=True)
-    if call.message.animation or call.message.photo:
-        await call.message.edit_caption(caption=text, reply_markup=kb)
-    else:
-        await call.message.edit_text(text=text, reply_markup=kb)
-    await call.answer()
-
-
-@router.callback_query(F.data == "menu:settings")
-async def cb_settings(call: CallbackQuery) -> None:
-    group = await ensure_group(call.message.chat.id, call.message.chat.title or "Private Chat")
-    group["omdb_active"] = bool(OMDB_API_KEY)
-    text = settings_text(call.message.chat.title or "Private Chat", group)
-    kb = settings_keyboard(group)
     if call.message.animation or call.message.photo:
         await call.message.edit_caption(caption=text, reply_markup=kb)
     else:

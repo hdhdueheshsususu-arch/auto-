@@ -102,10 +102,24 @@ async def update_group_field(chat_id: int, field: str, value) -> None:
         await db.commit()
 
 
+async def get_group(chat_id: int) -> dict | None:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM groups WHERE chat_id = ?", (chat_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def delete_group(chat_id: int) -> None:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("DELETE FROM groups WHERE chat_id = ?", (chat_id,))
+        await db.commit()
+
+
 async def get_all_groups() -> list[dict]:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM groups")
+        cur = await db.execute("SELECT * FROM groups ORDER BY title COLLATE NOCASE ASC")
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
 

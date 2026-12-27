@@ -6,7 +6,7 @@ from aiogram.types import Message
 
 from config import OWNER_ID
 from database.db import ensure_group, get_stats, track_message, update_group_field
-from handlers.settings import _is_admin
+from handlers.settings import _is_admin, open_group_selector
 from utils.fonts import announcement_text, fmt
 from utils.imdb import format_movie_card, lookup_movie
 
@@ -38,14 +38,18 @@ async def cmd_imdb(message: Message, command: CommandObject) -> None:
 
 @router.message(Command("setannouncement"))
 async def cmd_set_announcement(message: Message, command: CommandObject) -> None:
-    if not await _is_admin(message):
+    # In bot DM: always open Select Your Group first!
+    if message.chat.type == "private":
+        await open_group_selector(message, message.from_user.id, purpose="announce")
+        return
+    if not await _is_admin(message.bot, message.chat.id, message.from_user.id):
         await message.reply("Only group admins can set announcements.")
         return
     text = (command.args or "").strip()
     if not text and message.reply_to_message:
         text = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
     if not text:
-        await message.reply("Usage: <code>/setannouncement Your message here</code> (or reply to a message).")
+        await message.reply("Send <code>/setannouncement</code> in bot DM to pick a group, or pass text here.")
         return
 
     await ensure_group(message.chat.id, message.chat.title or "Group")
@@ -58,12 +62,15 @@ async def cmd_set_announcement(message: Message, command: CommandObject) -> None
 
 @router.message(Command("announce"))
 async def cmd_announce_now(message: Message) -> None:
-    if not await _is_admin(message):
+    if message.chat.type == "private":
+        await open_group_selector(message, message.from_user.id, purpose="panel")
+        return
+    if not await _is_admin(message.bot, message.chat.id, message.from_user.id):
         return
     group = await ensure_group(message.chat.id, message.chat.title or "Group")
     body = (group.get("announce_text") or "").strip()
     if not body:
-        await message.reply("No announcement set yet. Use <code>/setannouncement text</code> first.")
+        await message.reply("No announcement set yet. Use <code>/setannouncement</code> in bot DM first.")
         return
     sent = await message.answer(announcement_text(body))
     await update_group_field(message.chat.id, "last_announce_msg_id", sent.message_id)
@@ -72,7 +79,10 @@ async def cmd_announce_now(message: Message) -> None:
 
 @router.message(Command("clearannounce"))
 async def cmd_clear_announce(message: Message) -> None:
-    if not await _is_admin(message):
+    if message.chat.type == "private":
+        await open_group_selector(message, message.from_user.id, purpose="panel")
+        return
+    if not await _is_admin(message.bot, message.chat.id, message.from_user.id):
         return
     await ensure_group(message.chat.id, message.chat.title or "Group")
     await update_group_field(message.chat.id, "announce_enabled", 0)
@@ -82,7 +92,10 @@ async def cmd_clear_announce(message: Message) -> None:
 
 @router.message(Command("autoclean"))
 async def cmd_autoclean(message: Message, command: CommandObject) -> None:
-    if not await _is_admin(message):
+    if message.chat.type == "private":
+        await open_group_selector(message, message.from_user.id, purpose="panel")
+        return
+    if not await _is_admin(message.bot, message.chat.id, message.from_user.id):
         return
     arg = (command.args or "").strip().lower()
     await ensure_group(message.chat.id, message.chat.title or "Group")

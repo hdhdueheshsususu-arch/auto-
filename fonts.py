@@ -76,21 +76,49 @@ def help_text() -> str:
     )
 
 
+def select_group_text(has_groups: bool = True) -> str:
+    if not has_groups:
+        return (
+            f"<b>◈ {fmt('SELECT YOUR GROUP')}</b>\n"
+            f"{DIVIDER}\n"
+            f"<blockquote>{fmt('No connected groups found yet.')}\n\n"
+            f"<i>{fmt('Add me to your group as Admin first, then tap Refresh below.')}</i></blockquote>"
+        )
+    return (
+        f"<b>◈ {fmt('SELECT YOUR GROUP')}</b>\n"
+        f"{DIVIDER}\n"
+        f"<blockquote>{fmt('Choose a group below to set announcements, schedule auto clean, and manage settings directly from this DM.')}</blockquote>\n\n"
+        f"<i>{fmt(f'{BRAND_NAME} shows only groups where you are an admin.')}</i>"
+    )
+
+
+def announce_prompt_text(group_title: str) -> str:
+    return (
+        f"<b>📢 {fmt('SET ANNOUNCEMENT')}</b>\n"
+        f"{DIVIDER}\n"
+        f"<blockquote>{fmt('Selected Group')}: <b>{escape(group_title)}</b>\n\n"
+        f"{fmt('Send your announcement message right here in this bot DM.')}</blockquote>\n\n"
+        f"<i>{fmt('It will be saved and scheduled automatically for this group.')}</i>\n"
+        f"<i>{fmt('Send /cancel or tap Cancel below to abort.')}</i>"
+    )
+
+
 def settings_text(group_title: str, settings: dict) -> str:
     clean_state = "Enabled" if settings.get("clean_enabled") else "Disabled"
     ann_state = "Enabled" if settings.get("announce_enabled") else "Disabled"
     del_old = "Enabled" if settings.get("delete_prev_announce") else "Disabled"
-    imdb_mode = "OMDb + IMDb" if settings.get("omdb_active") else "Auto (Keyless)"
+    saved_preview = (settings.get("announce_text") or "").strip()
+    saved_label = (saved_preview[:48] + "…") if len(saved_preview) > 48 else (saved_preview or "Not set")
     return (
-        f"<b>⚙ {fmt(f'{BRAND_NAME.upper()} GROUP SETTINGS')}</b>\n"
+        f"<b>⚙ {fmt(f'{BRAND_NAME.upper()} GROUP CONTROL')}</b>\n"
         f"{DIVIDER}\n"
-        f"<blockquote>{fmt('Group')}: <b>{escape(group_title)}</b>\n"
-        f"{fmt('Configure cleanup cadence, notices, and IMDb replies.')}</blockquote>\n\n"
+        f"<blockquote>{fmt('Selected Group')}: <b>{escape(group_title)}</b>\n"
+        f"{fmt('All changes apply directly to this group.')}</blockquote>\n\n"
         f"<b>◈</b>  {fmt('Auto Clean')}: <b>{fmt(clean_state)}</b> · <code>{settings['clean_interval']} min</code>\n"
         f"<b>◈</b>  {fmt('Auto Announcement')}: <b>{fmt(ann_state)}</b> · <code>{settings['announce_interval']} min</code>\n"
         f"<b>◈</b>  {fmt('Replace Previous Notice')}: <b>{fmt(del_old)}</b>\n"
-        f"<b>◈</b>  {fmt('IMDb Lookup Mode')}: <b>{fmt(imdb_mode)}</b>\n\n"
-        f"<i>{fmt('Tap any control below to adjust.')}</i>"
+        f"<b>◈</b>  {fmt('Saved Notice')}: <i>{escape(saved_label)}</i>\n\n"
+        f"<i>{fmt('Tap Set Announcement to type your message in DM.')}</i>"
     )
 
 
@@ -120,7 +148,7 @@ def start_keyboard(bot_username: str) -> InlineKeyboardMarkup:
                 ),
                 InlineKeyboardButton(
                     text=f"⚙  {fmt('Settings')}",
-                    callback_data="menu:settings",
+                    callback_data="dm:groups",
                 ),
             ],
         ]
@@ -130,11 +158,47 @@ def start_keyboard(bot_username: str) -> InlineKeyboardMarkup:
 def back_keyboard(show_settings: bool = True) -> InlineKeyboardMarkup:
     row = [InlineKeyboardButton(text=f"←  {fmt('Back')}", callback_data="menu:home")]
     if show_settings:
-        row.append(InlineKeyboardButton(text=f"⚙  {fmt('Settings')}", callback_data="menu:settings"))
+        row.append(InlineKeyboardButton(text=f"⚙  {fmt('Settings')}", callback_data="dm:groups"))
     return InlineKeyboardMarkup(inline_keyboard=[row])
 
 
+def select_group_keyboard(groups: list[dict], purpose: str = "panel", bot_username: str = "") -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for g in groups:
+        title = (g.get("title") or f"Group {g['chat_id']}")[:34]
+        cb = f"ann:set:{g['chat_id']}" if purpose == "announce" else f"grp:open:{g['chat_id']}"
+        rows.append([InlineKeyboardButton(text=f"🎬  {title}", callback_data=cb)])
+
+    if not groups and bot_username:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"＋  {fmt('Add Me To Group')}",
+                url=f"https://t.me/{bot_username}?startgroup=true",
+            )
+        ])
+
+    rows.append([
+        InlineKeyboardButton(text=f"↻  {fmt('Refresh')}", callback_data=f"dm:groups:{purpose}"),
+        InlineKeyboardButton(text=f"←  {fmt('Back')}", callback_data="menu:home"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def cancel_announce_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"✕  {fmt('Cancel')}",
+                    callback_data=f"ann:cancel:{chat_id}",
+                )
+            ]
+        ]
+    )
+
+
 def settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
+    cid = settings["chat_id"]
     clean_lbl = "ON" if settings.get("clean_enabled") else "OFF"
     ann_lbl = "ON" if settings.get("announce_enabled") else "OFF"
     del_lbl = "ON" if settings.get("delete_prev_announce") else "OFF"
@@ -142,32 +206,48 @@ def settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"{fmt('Auto Clean')}: {clean_lbl}",
-                    callback_data="cfg:toggle_clean",
-                ),
-                InlineKeyboardButton(
-                    text=f"{fmt('Every')} {settings['clean_interval']}m",
-                    callback_data="cfg:cycle_clean",
-                ),
+                    text=f"📢  {fmt('Set Announcement')}",
+                    callback_data=f"ann:set:{cid}",
+                )
             ],
             [
                 InlineKeyboardButton(
                     text=f"{fmt('Announce')}: {ann_lbl}",
-                    callback_data="cfg:toggle_announce",
+                    callback_data=f"cfg:toggle_announce:{cid}",
                 ),
                 InlineKeyboardButton(
                     text=f"{fmt('Every')} {settings['announce_interval']}m",
-                    callback_data="cfg:cycle_announce",
+                    callback_data=f"cfg:cycle_announce:{cid}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{fmt('Auto Clean')}: {clean_lbl}",
+                    callback_data=f"cfg:toggle_clean:{cid}",
+                ),
+                InlineKeyboardButton(
+                    text=f"{fmt('Every')} {settings['clean_interval']}m",
+                    callback_data=f"cfg:cycle_clean:{cid}",
                 ),
             ],
             [
                 InlineKeyboardButton(
                     text=f"{fmt('Replace Old')}: {del_lbl}",
-                    callback_data="cfg:toggle_del_prev",
+                    callback_data=f"cfg:toggle_del_prev:{cid}",
                 ),
                 InlineKeyboardButton(
-                    text=f"←  {fmt('Back')}",
-                    callback_data="menu:home",
+                    text=f"↗  {fmt('Send Now')}",
+                    callback_data=f"ann:send:{cid}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🗑  {fmt('Clear Notice')}",
+                    callback_data=f"ann:clear:{cid}",
+                ),
+                InlineKeyboardButton(
+                    text=f"⇄  {fmt('Switch Group')}",
+                    callback_data="dm:groups:panel",
                 ),
             ],
         ]
