@@ -13,7 +13,7 @@ def _parse_int_env(name: str, default: int = 0) -> int:
 
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-BOT_USERNAME = os.getenv("BOT_USERNAME", "VersoraMovieBot").strip().lstrip("@")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "multivoxbot").strip().lstrip("@")
 OMDB_API_KEY = os.getenv("OMDB_API_KEY", "").strip()  # Optional: keyless IMDb works without this
 OWNER_ID = _parse_int_env("OWNER_ID", 0)
 

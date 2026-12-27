@@ -106,9 +106,8 @@ def announce_prompt_text(group_title: str) -> str:
 def settings_text(group_title: str, settings: dict) -> str:
     clean_state = "Enabled" if settings.get("clean_enabled") else "Disabled"
     ann_state = "Enabled" if settings.get("announce_enabled") else "Disabled"
-    del_old = "Enabled" if settings.get("delete_prev_announce") else "Disabled"
     saved_preview = (settings.get("announce_text") or "").strip()
-    saved_label = (saved_preview[:48] + "…") if len(saved_preview) > 48 else (saved_preview or "Not set")
+    saved_label = (saved_preview[:48] + "…") if len(saved_preview) > 48 else (saved_preview or "Default Surprise Banner")
     return (
         f"<b>⚙ {fmt(f'{BRAND_NAME.upper()} GROUP CONTROL')}</b>\n"
         f"{DIVIDER}\n"
@@ -116,19 +115,82 @@ def settings_text(group_title: str, settings: dict) -> str:
         f"{fmt('All changes apply directly to this group.')}</blockquote>\n\n"
         f"<b>◈</b>  {fmt('Auto Clean')}: <b>{fmt(clean_state)}</b> · <code>{settings['clean_interval']} min</code>\n"
         f"<b>◈</b>  {fmt('Auto Announcement')}: <b>{fmt(ann_state)}</b> · <code>{settings['announce_interval']} min</code>\n"
-        f"<b>◈</b>  {fmt('Replace Previous Notice')}: <b>{fmt(del_old)}</b>\n"
+        f"<b>◈</b>  {fmt('Broadcast Protection')}: <b>{fmt('Always Protected')}</b>\n"
         f"<b>◈</b>  {fmt('Saved Notice')}: <i>{escape(saved_label)}</i>\n\n"
         f"<i>{fmt('Tap Set Announcement to type your message in DM.')}</i>"
     )
 
 
+DEFAULT_SURPRISE_ANNOUNCEMENT = (
+    "We do not display advertisements here. This space is dedicated to sharing updates and useful information with you.\n\n"
+    "Tap the Surprise button below to open your animated member card in bot DM."
+)
+
+
 def announcement_text(body: str) -> str:
+    content = (body or "").strip() or DEFAULT_SURPRISE_ANNOUNCEMENT
     return (
         f"<b>📢 {fmt(f'{BRAND_NAME.upper()} BROADCAST')}</b>\n"
         f"{DIVIDER}\n"
-        f"<blockquote>{escape(body)}</blockquote>\n\n"
+        f"<blockquote>{escape(content)}</blockquote>\n\n"
         f"<i>{fmt('Managed automatically by')} {escape(BRAND_NAME)}</i>"
     )
+
+
+def announcement_keyboard(bot_username: str) -> InlineKeyboardMarkup:
+    clean = (bot_username or "").strip().lstrip("@").strip()
+    if not clean or clean.lower() == "yourbotusername":
+        url = "https://t.me/"
+    else:
+        url = f"https://t.me/{clean}?start=surprise"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🎁  {fmt('Surprise')}",
+                    url=url,
+                )
+            ]
+        ]
+    )
+
+
+def surprise_caption(full_name: str, user_id: int, username: str | None = None) -> str:
+    handle = f"@{username}" if username else "—"
+    return (
+        f"<b>◈ {fmt(f'{BRAND_NAME.upper()} MEMBER CARD')}</b>\n"
+        f"{DIVIDER}\n"
+        f"<b>◈</b>  {fmt('Name')}: <b>{escape(full_name)}</b>\n"
+        f"<b>◈</b>  {fmt('User ID')}: <code>{user_id}</code>\n"
+        f"<b>◈</b>  {fmt('Username')}: {escape(handle)}\n"
+        f"<blockquote>We do not display advertisements here. This space is dedicated to sharing updates and useful information with you.\n\n"
+        f"- ✨ Your support means everything to us.\n"
+        f"- ❤️ Thank you for being a part of our journey.\n"
+        f"- 🤝 We value your trust and support.\n"
+        f"- 🔔 Stay connected for future updates.\n"
+        f"- 💜 A community built on trust, not advertisements.\n"
+        f"- ❤️ Dear Friends,\n\n"
+        f"  Thank you for being part of our community! ❤️\n\n"
+        f"  — Team @multivoxbot</blockquote>\n"
+        f"<i>{fmt('Tap Start below to explore')} {escape(BRAND_NAME)}.</i>"
+    )
+
+
+def surprise_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"✦  {fmt('Start')}",
+                    callback_data="menu:home",
+                )
+            ]
+        ]
+    )
+
+
+def thanks_farewell_caption() -> str:
+    return f"<i>“{fmt('We hope to see you again. Thank you so much for your support!')}” ❤️</i>"
 
 
 def start_keyboard(bot_username: str) -> InlineKeyboardMarkup:
@@ -201,7 +263,6 @@ def settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
     cid = settings["chat_id"]
     clean_lbl = "ON" if settings.get("clean_enabled") else "OFF"
     ann_lbl = "ON" if settings.get("announce_enabled") else "OFF"
-    del_lbl = "ON" if settings.get("delete_prev_announce") else "OFF"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -232,19 +293,15 @@ def settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text=f"{fmt('Replace Old')}: {del_lbl}",
-                    callback_data=f"cfg:toggle_del_prev:{cid}",
-                ),
-                InlineKeyboardButton(
                     text=f"↗  {fmt('Send Now')}",
                     callback_data=f"ann:send:{cid}",
                 ),
-            ],
-            [
                 InlineKeyboardButton(
                     text=f"🗑  {fmt('Clear Notice')}",
                     callback_data=f"ann:clear:{cid}",
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text=f"⇄  {fmt('Switch Group')}",
                     callback_data="dm:groups:panel",

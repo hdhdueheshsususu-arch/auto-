@@ -28,7 +28,7 @@ from utils.fonts import (
 
 router = Router()
 
-INTERVAL_STEPS = [15, 30, 60, 120, 360]
+INTERVAL_STEPS = [1, 5, 15, 30, 60, 120, 360]
 
 
 class AnnouncementStates(StatesGroup):
@@ -153,8 +153,6 @@ async def cb_config_action(call: CallbackQuery) -> None:
         await update_group_field(chat_id, "announce_enabled", 0 if group["announce_enabled"] else 1)
     elif action == "cycle_announce":
         await update_group_field(chat_id, "announce_interval", _next_interval(int(group["announce_interval"])))
-    elif action == "toggle_del_prev":
-        await update_group_field(chat_id, "delete_prev_announce", 0 if group["delete_prev_announce"] else 1)
 
     await _render_group_panel(call, chat_id)
     await call.answer("Updated")
@@ -212,9 +210,12 @@ async def receive_announcement_dm(message: Message, state: FSMContext) -> None:
     await update_group_field(chat_id, "announce_text", body)
     await update_group_field(chat_id, "announce_enabled", 1)
 
+    me = await message.bot.get_me()
+    from utils.fonts import announcement_keyboard
     await message.answer(
         f"<b>✓ {fmt('Announcement Saved For')} {escape(title)}</b>\n\n"
-        + announcement_text(body)
+        + announcement_text(body),
+        reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
     )
     await _render_group_panel(message, chat_id)
 
@@ -227,14 +228,21 @@ async def cb_ann_send_now(call: CallbackQuery) -> None:
         return
     group = await get_group(chat_id)
     body = (group.get("announce_text") or "").strip() if group else ""
-    if not body:
-        await call.answer("Set an announcement message first.", show_alert=True)
-        return
     try:
-        sent = await call.bot.send_message(chat_id=chat_id, text=announcement_text(body))
+        me = await call.bot.get_me()
+        from database.db import protect_message
+        from utils.fonts import announcement_keyboard
+        from utils.scheduler import send_group_announcement_banner
+        sent = await send_group_announcement_banner(
+            bot=call.bot,
+            chat_id=chat_id,
+            caption=announcement_text(body),
+            reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
+        )
+        await protect_message(chat_id, sent.message_id)
         await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
         await update_group_field(chat_id, "last_announce_at", int(time.time()))
-        await call.answer("Sent to group!", show_alert=True)
+        await call.answer("Animated banner sent with Surprise button!", show_alert=True)
     except Exception as exc:
         await call.answer(f"Send failed: {str(exc)[:60]}", show_alert=True)
 
