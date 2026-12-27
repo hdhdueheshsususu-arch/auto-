@@ -8,6 +8,8 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.types import BufferedInputFile, FSInputFile
 
 from config import (
+    BANNER_FILE_ID,
+    BANNER_PATH,
     BOT_USERNAME,
     SCHEDULER_TICK_SECONDS,
     THANKS_BANNER_FILE_ID,
@@ -105,6 +107,49 @@ async def _run_dm_farewells(bot: Bot) -> None:
     await delete_farewell_ids(done_ids)
 
 
+async def send_group_announcement_banner(bot: Bot, chat_id: int, caption: str, reply_markup):
+    """Send animated banner + Surprise description + Surprise button to a group."""
+    if len(caption) <= 1024:
+        if BANNER_FILE_ID:
+            try:
+                return await bot.send_animation(
+                    chat_id=chat_id,
+                    animation=BANNER_FILE_ID,
+                    caption=caption,
+                    reply_markup=reply_markup,
+                )
+            except Exception:
+                pass
+        if BANNER_PATH and os.path.exists(BANNER_PATH):
+            try:
+                return await bot.send_animation(
+                    chat_id=chat_id,
+                    animation=FSInputFile(BANNER_PATH),
+                    caption=caption,
+                    reply_markup=reply_markup,
+                )
+            except Exception:
+                pass
+    else:
+        if BANNER_FILE_ID:
+            try:
+                anim_msg = await bot.send_animation(chat_id=chat_id, animation=BANNER_FILE_ID)
+                await protect_message(chat_id, anim_msg.message_id)
+            except Exception:
+                pass
+        elif BANNER_PATH and os.path.exists(BANNER_PATH):
+            try:
+                anim_msg = await bot.send_animation(chat_id=chat_id, animation=FSInputFile(BANNER_PATH))
+                await protect_message(chat_id, anim_msg.message_id)
+            except Exception:
+                pass
+    return await bot.send_message(
+        chat_id=chat_id,
+        text=caption,
+        reply_markup=reply_markup,
+    )
+
+
 async def _run_auto_announcements(bot: Bot) -> None:
     now = int(time.time())
     groups = await get_all_groups()
@@ -124,9 +169,7 @@ async def _run_auto_announcements(bot: Bot) -> None:
         if not g.get("announce_enabled"):
             continue
         text = (g.get("announce_text") or "").strip()
-        if not text:
-            continue
-        interval_sec = max(5, int(g.get("announce_interval") or 60)) * 60
+        interval_sec = max(1, int(g.get("announce_interval") or 1)) * 60
         last_at = int(g.get("last_announce_at") or 0)
         if now - last_at < interval_sec:
             continue
@@ -134,9 +177,10 @@ async def _run_auto_announcements(bot: Bot) -> None:
         chat_id = g["chat_id"]
         # Broadcast messages are ALWAYS protected and never auto-deleted
         try:
-            sent = await bot.send_message(
+            sent = await send_group_announcement_banner(
+                bot=bot,
                 chat_id=chat_id,
-                text=announcement_text(text),
+                caption=announcement_text(text),
                 reply_markup=kb,
             )
             await protect_message(chat_id, sent.message_id)

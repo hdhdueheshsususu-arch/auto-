@@ -71,12 +71,12 @@ async def cmd_announce_now(message: Message) -> None:
         return
     group = await ensure_group(message.chat.id, message.chat.title or "Group")
     body = (group.get("announce_text") or "").strip()
-    if not body:
-        await message.reply("No announcement set yet. Use <code>/setannouncement</code> in bot DM first.")
-        return
     me = await message.bot.get_me()
-    sent = await message.answer(
-        announcement_text(body),
+    from utils.scheduler import send_group_announcement_banner
+    sent = await send_group_announcement_banner(
+        bot=message.bot,
+        chat_id=message.chat.id,
+        caption=announcement_text(body),
         reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
     )
     await protect_message(message.chat.id, sent.message_id)

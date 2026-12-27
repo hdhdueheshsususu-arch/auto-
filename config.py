@@ -25,8 +25,8 @@ THANKS_BANNER_FILE_ID = os.getenv("THANKS_BANNER_FILE_ID", "").strip()
 
 SURPRISE_CLEAN_MINUTES = _parse_int_env("SURPRISE_CLEAN_MINUTES", 10)
 DEFAULT_CLEAN_INTERVAL = _parse_int_env("DEFAULT_CLEAN_INTERVAL", 60)       # minutes
-DEFAULT_ANNOUNCE_INTERVAL = _parse_int_env("DEFAULT_ANNOUNCE_INTERVAL", 60) # minutes
-SCHEDULER_TICK_SECONDS = _parse_int_env("SCHEDULER_TICK_SECONDS", 30)
+DEFAULT_ANNOUNCE_INTERVAL = _parse_int_env("DEFAULT_ANNOUNCE_INTERVAL", 1)  # minutes (every 1 min)
+SCHEDULER_TICK_SECONDS = _parse_int_env("SCHEDULER_TICK_SECONDS", 15)
 
 FONT_STYLE = os.getenv("FONT_STYLE", "small_caps").strip()
 BRAND_NAME = os.getenv("BRAND_NAME", "Versora").strip()
