@@ -20,7 +20,10 @@ OWNER_ID = _parse_int_env("OWNER_ID", 0)
 # Animated banner shown on /start (use BANNER_FILE_ID after running /fileid for instant sending)
 BANNER_FILE_ID = os.getenv("BANNER_FILE_ID", "").strip()
 BANNER_PATH = os.getenv("BANNER_PATH", "assets/versora_banner.gif").strip()
+THANKS_BANNER_PATH = os.getenv("THANKS_BANNER_PATH", "assets/versora_thanks.gif").strip()
+THANKS_BANNER_FILE_ID = os.getenv("THANKS_BANNER_FILE_ID", "").strip()
 
+SURPRISE_CLEAN_MINUTES = _parse_int_env("SURPRISE_CLEAN_MINUTES", 10)
 DEFAULT_CLEAN_INTERVAL = _parse_int_env("DEFAULT_CLEAN_INTERVAL", 60)       # minutes
 DEFAULT_ANNOUNCE_INTERVAL = _parse_int_env("DEFAULT_ANNOUNCE_INTERVAL", 60) # minutes
 SCHEDULER_TICK_SECONDS = _parse_int_env("SCHEDULER_TICK_SECONDS", 30)

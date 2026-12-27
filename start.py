@@ -1,20 +1,63 @@
+import asyncio
+import io
 import os
 
 from aiogram import F, Router
 from aiogram.enums import ChatMemberStatus
-from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, ChatMemberUpdated, FSInputFile, Message
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    ChatMemberUpdated,
+    FSInputFile,
+    Message,
+)
 
-from config import BANNER_FILE_ID, BANNER_PATH, BOT_USERNAME
-from database.db import delete_group, ensure_group, upsert_user
+from config import BANNER_FILE_ID, BANNER_PATH, BOT_USERNAME, SURPRISE_CLEAN_MINUTES
+from database.db import delete_group, ensure_group, schedule_dm_farewell, upsert_user
+from utils.dp_banner import build_rotating_dp_gif
 from utils.fonts import (
     back_keyboard,
     help_text,
     start_keyboard,
+    surprise_caption,
+    surprise_keyboard,
     welcome_caption,
 )
 
 router = Router()
+
+
+async def send_surprise_card(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    dp_bytes: bytes | None = None
+    try:
+        photos = await message.bot.get_user_profile_photos(user.id, limit=1)
+        if photos.total_count > 0:
+            photo_size = photos.photos[0][-1]
+            tg_file = await message.bot.get_file(photo_size.file_id)
+            buf = io.BytesIO()
+            await message.bot.download_file(tg_file.file_path, destination=buf)
+            dp_bytes = buf.getvalue()
+    except Exception:
+        dp_bytes = None
+
+    gif_bytes = await asyncio.to_thread(
+        build_rotating_dp_gif,
+        user.full_name or "Member",
+        user.id,
+        dp_bytes,
+    )
+    sent = await message.answer_animation(
+        animation=BufferedInputFile(gif_bytes, filename=f"versora_{user.id}.gif"),
+        caption=surprise_caption(user.full_name or "Member", user.id, user.username),
+        reply_markup=surprise_keyboard(),
+    )
+    # Auto-clean DM messages after 10 minutes and send animated Thanks farewell banner
+    to_clean = [message.message_id, sent.message_id]
+    await schedule_dm_farewell(message.chat.id, to_clean, delay_minutes=SURPRISE_CLEAN_MINUTES)
 
 
 async def send_welcome(message: Message) -> None:
@@ -61,7 +104,7 @@ async def on_bot_membership_change(event: ChatMemberUpdated) -> None:
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
+async def cmd_start(message: Message, command: CommandObject) -> None:
     if message.from_user:
         await upsert_user(
             message.from_user.id,
@@ -70,6 +113,12 @@ async def cmd_start(message: Message) -> None:
         )
     if message.chat.type in ("group", "supergroup"):
         await ensure_group(message.chat.id, message.chat.title or "Group")
+
+    payload = (command.args or "").strip().lower()
+    if payload == "surprise" and message.chat.type == "private":
+        await send_surprise_card(message)
+        return
+
     await send_welcome(message)
 
 

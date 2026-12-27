@@ -231,10 +231,16 @@ async def cb_ann_send_now(call: CallbackQuery) -> None:
         await call.answer("Set an announcement message first.", show_alert=True)
         return
     try:
-        sent = await call.bot.send_message(chat_id=chat_id, text=announcement_text(body))
+        me = await call.bot.get_me()
+        from utils.fonts import announcement_keyboard
+        sent = await call.bot.send_message(
+            chat_id=chat_id,
+            text=announcement_text(body),
+            reply_markup=announcement_keyboard(BOT_USERNAME or me.username or ""),
+        )
         await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
         await update_group_field(chat_id, "last_announce_at", int(time.time()))
-        await call.answer("Sent to group!", show_alert=True)
+        await call.answer("Sent to group with Surprise button!", show_alert=True)
     except Exception as exc:
         await call.answer(f"Send failed: {str(exc)[:60]}", show_alert=True)
 

@@ -131,6 +131,51 @@ def announcement_text(body: str) -> str:
     )
 
 
+def announcement_keyboard(bot_username: str) -> InlineKeyboardMarkup:
+    url = f"https://t.me/{bot_username}?start=surprise" if bot_username else "https://t.me/"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🎁  {fmt('Surprise')}",
+                    url=url,
+                )
+            ]
+        ]
+    )
+
+
+def surprise_caption(full_name: str, user_id: int, username: str | None = None) -> str:
+    handle = f"@{username}" if username else "—"
+    return (
+        f"<b>◈ {fmt(f'{BRAND_NAME.upper()} MEMBER CARD')}</b>\n"
+        f"{DIVIDER}\n"
+        f"<b>◈</b>  {fmt('Name')}: <b>{escape(full_name)}</b>\n"
+        f"<b>◈</b>  {fmt('User ID')}: <code>{user_id}</code>\n"
+        f"<b>◈</b>  {fmt('Username')}: {escape(handle)}\n"
+        f"<blockquote>{fmt('My dear friends, no ads are shown here — only urgent updates.')}\n\n"
+        f"<b>{fmt('Thank you for using me.')}</b></blockquote>\n"
+        f"<i>{fmt('Tap Start below to explore')} {escape(BRAND_NAME)}.</i>"
+    )
+
+
+def surprise_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"✦  {fmt('Start')}",
+                    callback_data="menu:home",
+                )
+            ]
+        ]
+    )
+
+
+def thanks_farewell_caption() -> str:
+    return f"<i>{fmt('Eniyum ningal varum ennu pratheekshikkunnu, orupaad nanni.')}</i>"
+
+
 def start_keyboard(bot_username: str) -> InlineKeyboardMarkup:
     add_url = f"https://t.me/{bot_username}?startgroup=true" if bot_username else "https://t.me/"
     return InlineKeyboardMarkup(

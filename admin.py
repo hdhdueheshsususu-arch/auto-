@@ -1,13 +1,15 @@
+import asyncio
 import time
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
-from config import OWNER_ID
-from database.db import ensure_group, get_stats, track_message, update_group_field
+from config import BOT_USERNAME, OWNER_ID
+from database.db import ensure_group, get_all_user_ids, get_stats, track_message, update_group_field
 from handlers.settings import _is_admin, open_group_selector
-from utils.fonts import announcement_text, fmt
+from utils.fonts import announcement_keyboard, announcement_text, fmt
 from utils.imdb import format_movie_card, lookup_movie
 
 router = Router()
@@ -72,7 +74,11 @@ async def cmd_announce_now(message: Message) -> None:
     if not body:
         await message.reply("No announcement set yet. Use <code>/setannouncement</code> in bot DM first.")
         return
-    sent = await message.answer(announcement_text(body))
+    me = await message.bot.get_me()
+    sent = await message.answer(
+        announcement_text(body),
+        reply_markup=announcement_keyboard(BOT_USERNAME or me.username or ""),
+    )
     await update_group_field(message.chat.id, "last_announce_msg_id", sent.message_id)
     await update_group_field(message.chat.id, "last_announce_at", int(time.time()))
 
@@ -133,15 +139,68 @@ async def cmd_fileid(message: Message) -> None:
     await message.reply(f"<b>BANNER_FILE_ID</b>\n<code>{fid}</code>")
 
 
+@router.message(Command("broadcast"))
+async def cmd_broadcast(message: Message, command: CommandObject) -> None:
+    """Owner-only silent broadcast — regular members receive zero reply."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+
+    target_text = (command.args or "").strip()
+    reply_msg = message.reply_to_message
+    if not target_text and not reply_msg:
+        await message.answer("Usage: <code>/broadcast your message</code> (or reply to any message).")
+        return
+
+    user_ids = await get_all_user_ids()
+    if not user_ids:
+        await message.answer("No users recorded yet.")
+        return
+
+    status = await message.answer(f"<i>{fmt('Broadcasting to')} {len(user_ids)} {fmt('users...')}</i>")
+    sent_ok = 0
+    failed = 0
+
+    for uid in user_ids:
+        try:
+            if reply_msg:
+                await reply_msg.copy_to(chat_id=uid)
+            else:
+                await message.bot.send_message(chat_id=uid, text=target_text)
+            sent_ok += 1
+            await asyncio.sleep(0.05)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+            try:
+                if reply_msg:
+                    await reply_msg.copy_to(chat_id=uid)
+                else:
+                    await message.bot.send_message(chat_id=uid, text=target_text)
+                sent_ok += 1
+            except Exception:
+                failed += 1
+        except TelegramForbiddenError:
+            failed += 1
+        except Exception:
+            failed += 1
+
+    await status.edit_text(
+        f"<b>✓ {fmt('BROADCAST COMPLETE')}</b>\n"
+        f"<b>◈</b>  {fmt('Delivered')}: <code>{sent_ok}</code>\n"
+        f"<b>◈</b>  {fmt('Failed')}: <code>{failed}</code>"
+    )
+
+
 @router.message(Command("stats"))
 async def cmd_stats(message: Message) -> None:
-    if OWNER_ID and message.from_user and message.from_user.id != OWNER_ID:
+    """Owner-only silent stats — regular members receive zero reply."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
         return
     s = await get_stats()
     await message.answer(
         f"<b>📊 {fmt('BOT STATISTICS')}</b>\n"
         f"<b>◈</b>  {fmt('Users')}: <code>{s['users']}</code>\n"
         f"<b>◈</b>  {fmt('Groups')}: <code>{s['groups']}</code>\n"
+        f"<b>◈</b>  {fmt('Movies')}: <code>{s.get('movies', 0)}</code>\n"
         f"<b>◈</b>  {fmt('Queued Deletes')}: <code>{s['queued_deletes']}</code>"
     )
 

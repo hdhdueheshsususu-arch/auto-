@@ -1,18 +1,28 @@
 import asyncio
 import logging
+import os
 import time
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.types import BufferedInputFile, FSInputFile
 
-from config import SCHEDULER_TICK_SECONDS
+from config import (
+    BOT_USERNAME,
+    SCHEDULER_TICK_SECONDS,
+    THANKS_BANNER_FILE_ID,
+    THANKS_BANNER_PATH,
+)
 from database.db import (
+    delete_farewell_ids,
     delete_tracked_ids,
+    fetch_due_farewells,
     fetch_due_messages,
     get_all_groups,
     update_group_field,
 )
-from utils.fonts import announcement_text
+from utils.dp_banner import build_thanks_gif
+from utils.fonts import announcement_keyboard, announcement_text, thanks_farewell_caption
 
 logger = logging.getLogger("versora.scheduler")
 
@@ -36,9 +46,71 @@ async def _run_auto_clean(bot: Bot) -> None:
     await delete_tracked_ids(done_ids)
 
 
+async def _send_thanks_banner(bot: Bot, chat_id: int) -> None:
+    caption = thanks_farewell_caption()
+    if THANKS_BANNER_FILE_ID:
+        try:
+            await bot.send_animation(chat_id=chat_id, animation=THANKS_BANNER_FILE_ID, caption=caption)
+            return
+        except Exception:
+            pass
+    if THANKS_BANNER_PATH and os.path.exists(THANKS_BANNER_PATH):
+        try:
+            await bot.send_animation(chat_id=chat_id, animation=FSInputFile(THANKS_BANNER_PATH), caption=caption)
+            return
+        except Exception:
+            pass
+    try:
+        gif_bytes = await asyncio.to_thread(build_thanks_gif)
+        await bot.send_animation(
+            chat_id=chat_id,
+            animation=BufferedInputFile(gif_bytes, filename="versora_thanks.gif"),
+            caption=caption,
+        )
+    except Exception:
+        await bot.send_message(chat_id=chat_id, text=caption)
+
+
+async def _run_dm_farewells(bot: Bot) -> None:
+    due = await fetch_due_farewells(limit=30)
+    if not due:
+        return
+    done_ids: list[int] = []
+    for item in due:
+        chat_id = item["chat_id"]
+        raw_ids = (item.get("delete_msg_ids") or "").split(",")
+        for mid_str in raw_ids:
+            mid_str = mid_str.strip()
+            if not mid_str.isdigit():
+                continue
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=int(mid_str))
+            except Exception:
+                pass
+        try:
+            await _send_thanks_banner(bot, chat_id)
+        except TelegramForbiddenError:
+            pass
+        except Exception as exc:
+            logger.warning("Farewell banner failed for %s: %s", chat_id, exc)
+        done_ids.append(item["id"])
+    await delete_farewell_ids(done_ids)
+
+
 async def _run_auto_announcements(bot: Bot) -> None:
     now = int(time.time())
     groups = await get_all_groups()
+    if not groups:
+        return
+    username = BOT_USERNAME
+    if not username:
+        try:
+            me = await bot.get_me()
+            username = me.username or ""
+        except Exception:
+            username = ""
+    kb = announcement_keyboard(username)
+
     for g in groups:
         if not g.get("announce_enabled"):
             continue
@@ -58,7 +130,11 @@ async def _run_auto_announcements(bot: Bot) -> None:
                 pass
 
         try:
-            sent = await bot.send_message(chat_id=chat_id, text=announcement_text(text))
+            sent = await bot.send_message(
+                chat_id=chat_id,
+                text=announcement_text(text),
+                reply_markup=kb,
+            )
             await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
             await update_group_field(chat_id, "last_announce_at", now)
         except TelegramForbiddenError:
@@ -73,6 +149,7 @@ async def start_background_tasks(bot: Bot) -> None:
     while True:
         try:
             await _run_auto_clean(bot)
+            await _run_dm_farewells(bot)
             await _run_auto_announcements(bot)
         except asyncio.CancelledError:
             raise

@@ -5,10 +5,38 @@ import aiosqlite
 from config import DATABASE_PATH, DEFAULT_ANNOUNCE_INTERVAL, DEFAULT_CLEAN_INTERVAL
 
 
+async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
+    """Safely add new columns to an existing SQLite table without losing old data."""
+    cur = await db.execute(f"PRAGMA table_info({table})")
+    existing = {row[1] for row in await cur.fetchall()}
+    for col_name, col_def in columns.items():
+        if col_name not in existing:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+
 async def init_db() -> None:
     os.makedirs(os.path.dirname(DATABASE_PATH) or ".", exist_ok=True)
+    clean_default = int(DEFAULT_CLEAN_INTERVAL or 60)
+    announce_default = int(DEFAULT_ANNOUNCE_INTERVAL or 60)
+
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute("PRAGMA journal_mode=WAL;")
+
+        # Preserved legacy movies table from your original db.py
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS movies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                title TEXT NOT NULL,
+                link TEXT,
+                poster TEXT,
+                description TEXT
+            )
+            """
+        )
+
+        # Users table for /stats
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -19,23 +47,51 @@ async def init_db() -> None:
             )
             """
         )
+
+        # Groups table (backward-compatible with original db.py + upgraded DM controls)
         await db.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS groups (
                 chat_id INTEGER PRIMARY KEY,
                 title TEXT,
                 clean_enabled INTEGER DEFAULT 0,
-                clean_interval INTEGER DEFAULT ?,
+                clean_interval INTEGER DEFAULT {clean_default},
                 announce_enabled INTEGER DEFAULT 0,
-                announce_interval INTEGER DEFAULT ?,
+                announce_interval INTEGER DEFAULT {announce_default},
                 announce_text TEXT DEFAULT '',
                 delete_prev_announce INTEGER DEFAULT 1,
+                last_announcement_id INTEGER,
                 last_announce_msg_id INTEGER DEFAULT 0,
                 last_announce_at INTEGER DEFAULT 0
             )
-            """,
-            (DEFAULT_CLEAN_INTERVAL, DEFAULT_ANNOUNCE_INTERVAL),
+            """
         )
+
+        # Auto-migrate existing movie_bot.db files from your old db.py
+        await _ensure_columns(
+            db,
+            "groups",
+            {
+                "clean_interval": f"INTEGER DEFAULT {clean_default}",
+                "announce_text": "TEXT DEFAULT ''",
+                "delete_prev_announce": "INTEGER DEFAULT 1",
+                "last_announcement_id": "INTEGER",
+                "last_announce_msg_id": "INTEGER DEFAULT 0",
+                "last_announce_at": "INTEGER DEFAULT 0",
+            },
+        )
+
+        # Copy legacy last_announcement_id into last_announce_msg_id if present
+        await db.execute(
+            """
+            UPDATE groups
+            SET last_announce_msg_id = last_announcement_id
+            WHERE (last_announce_msg_id IS NULL OR last_announce_msg_id = 0)
+              AND last_announcement_id IS NOT NULL
+            """
+        )
+
+        # Auto Clean delete queue
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS tracked_messages (
@@ -49,7 +105,27 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_tracked_due ON tracked_messages(delete_after)"
         )
+
+        # 10-minute Surprise DM clean + animated Thanks banner queue
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dm_farewells (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                delete_msg_ids TEXT NOT NULL,
+                run_after INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_farewells_due ON dm_farewells(run_after)"
+        )
         await db.commit()
+
+
+async def save_group(chat_id: int, title: str = "Group") -> None:
+    """Backward-compatible helper from your original db.py."""
+    await ensure_group(chat_id, title)
 
 
 async def upsert_user(user_id: int, first_name: str, username: str | None) -> None:
@@ -76,7 +152,7 @@ async def ensure_group(chat_id: int, title: str = "Group") -> dict:
             VALUES (?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title
             """,
-            (chat_id, title, DEFAULT_CLEAN_INTERVAL, DEFAULT_ANNOUNCE_INTERVAL),
+            (chat_id, title, int(DEFAULT_CLEAN_INTERVAL or 60), int(DEFAULT_ANNOUNCE_INTERVAL or 60)),
         )
         await db.commit()
         cur = await db.execute("SELECT * FROM groups WHERE chat_id = ?", (chat_id,))
@@ -92,6 +168,7 @@ async def update_group_field(chat_id: int, field: str, value) -> None:
         "announce_interval",
         "announce_text",
         "delete_prev_announce",
+        "last_announcement_id",
         "last_announce_msg_id",
         "last_announce_at",
     }
@@ -99,6 +176,11 @@ async def update_group_field(chat_id: int, field: str, value) -> None:
         raise ValueError(f"Unsupported field: {field}")
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(f"UPDATE groups SET {field} = ? WHERE chat_id = ?", (value, chat_id))
+        if field == "last_announce_msg_id":
+            await db.execute(
+                "UPDATE groups SET last_announcement_id = ? WHERE chat_id = ?",
+                (value, chat_id),
+            )
         await db.commit()
 
 
@@ -155,13 +237,54 @@ async def delete_tracked_ids(ids: list[int]) -> None:
         await db.commit()
 
 
+async def get_all_user_ids() -> list[int]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute("SELECT user_id FROM users")
+        rows = await cur.fetchall()
+        return [int(r[0]) for r in rows]
+
+
+async def schedule_dm_farewell(chat_id: int, message_ids: list[int], delay_minutes: int = 10) -> None:
+    run_after = int(time.time()) + max(1, delay_minutes) * 60
+    ids_csv = ",".join(str(int(mid)) for mid in message_ids if mid)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO dm_farewells (chat_id, delete_msg_ids, run_after) VALUES (?, ?, ?)",
+            (chat_id, ids_csv, run_after),
+        )
+        await db.commit()
+
+
+async def fetch_due_farewells(limit: int = 40) -> list[dict]:
+    now = int(time.time())
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT id, chat_id, delete_msg_ids FROM dm_farewells WHERE run_after <= ? LIMIT ?",
+            (now, limit),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def delete_farewell_ids(ids: list[int]) -> None:
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(f"DELETE FROM dm_farewells WHERE id IN ({placeholders})", ids)
+        await db.commit()
+
+
 async def get_stats() -> dict:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         u = await (await db.execute("SELECT COUNT(*) FROM users")).fetchone()
         g = await (await db.execute("SELECT COUNT(*) FROM groups")).fetchone()
+        m = await (await db.execute("SELECT COUNT(*) FROM movies")).fetchone()
         q = await (await db.execute("SELECT COUNT(*) FROM tracked_messages")).fetchone()
         return {
             "users": u[0] if u else 0,
             "groups": g[0] if g else 0,
+            "movies": m[0] if m else 0,
             "queued_deletes": q[0] if q else 0,
         }
