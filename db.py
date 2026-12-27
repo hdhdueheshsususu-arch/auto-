@@ -59,10 +59,21 @@ async def init_db() -> None:
                 announce_enabled INTEGER DEFAULT 0,
                 announce_interval INTEGER DEFAULT {announce_default},
                 announce_text TEXT DEFAULT '',
-                delete_prev_announce INTEGER DEFAULT 1,
+                delete_prev_announce INTEGER DEFAULT 0,
                 last_announcement_id INTEGER,
                 last_announce_msg_id INTEGER DEFAULT 0,
                 last_announce_at INTEGER DEFAULT 0
+            )
+            """
+        )
+
+        # Protected broadcast / announcement messages (NEVER auto-deleted)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS protected_messages (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
             )
             """
         )
@@ -74,7 +85,7 @@ async def init_db() -> None:
             {
                 "clean_interval": f"INTEGER DEFAULT {clean_default}",
                 "announce_text": "TEXT DEFAULT ''",
-                "delete_prev_announce": "INTEGER DEFAULT 1",
+                "delete_prev_announce": "INTEGER DEFAULT 0",
                 "last_announcement_id": "INTEGER",
                 "last_announce_msg_id": "INTEGER DEFAULT 0",
                 "last_announce_at": "INTEGER DEFAULT 0",
@@ -206,7 +217,32 @@ async def get_all_groups() -> list[dict]:
         return [dict(r) for r in rows]
 
 
+async def protect_message(chat_id: int, message_id: int) -> None:
+    """Mark a broadcast/announcement message so Auto Clean NEVER deletes it."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO protected_messages (chat_id, message_id) VALUES (?, ?)",
+            (chat_id, message_id),
+        )
+        await db.execute(
+            "DELETE FROM tracked_messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+        await db.commit()
+
+
+async def is_message_protected(chat_id: int, message_id: int) -> bool:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute(
+            "SELECT 1 FROM protected_messages WHERE chat_id = ? AND message_id = ? LIMIT 1",
+            (chat_id, message_id),
+        )
+        return (await cur.fetchone()) is not None
+
+
 async def track_message(chat_id: int, message_id: int, delay_minutes: int) -> None:
+    if await is_message_protected(chat_id, message_id):
+        return
     delete_after = int(time.time()) + max(1, delay_minutes) * 60
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(

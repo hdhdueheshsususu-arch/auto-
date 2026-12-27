@@ -19,6 +19,8 @@ from database.db import (
     fetch_due_farewells,
     fetch_due_messages,
     get_all_groups,
+    is_message_protected,
+    protect_message,
     update_group_field,
 )
 from utils.dp_banner import build_thanks_gif
@@ -33,6 +35,9 @@ async def _run_auto_clean(bot: Bot) -> None:
         return
     done_ids: list[int] = []
     for item in due:
+        if await is_message_protected(item["chat_id"], item["message_id"]):
+            done_ids.append(item["id"])
+            continue
         try:
             await bot.delete_message(chat_id=item["chat_id"], message_id=item["message_id"])
         except TelegramRetryAfter as exc:
@@ -83,8 +88,11 @@ async def _run_dm_farewells(bot: Bot) -> None:
             mid_str = mid_str.strip()
             if not mid_str.isdigit():
                 continue
+            mid_int = int(mid_str)
+            if await is_message_protected(chat_id, mid_int):
+                continue
             try:
-                await bot.delete_message(chat_id=chat_id, message_id=int(mid_str))
+                await bot.delete_message(chat_id=chat_id, message_id=mid_int)
             except Exception:
                 pass
         try:
@@ -124,18 +132,14 @@ async def _run_auto_announcements(bot: Bot) -> None:
             continue
 
         chat_id = g["chat_id"]
-        if g.get("delete_prev_announce") and g.get("last_announce_msg_id"):
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=g["last_announce_msg_id"])
-            except Exception:
-                pass
-
+        # Broadcast messages are ALWAYS protected and never auto-deleted
         try:
             sent = await bot.send_message(
                 chat_id=chat_id,
                 text=announcement_text(text),
                 reply_markup=kb,
             )
+            await protect_message(chat_id, sent.message_id)
             await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
             await update_group_field(chat_id, "last_announce_at", now)
         except TelegramForbiddenError:

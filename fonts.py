@@ -177,7 +177,7 @@ def surprise_keyboard() -> InlineKeyboardMarkup:
 
 
 def thanks_farewell_caption() -> str:
-    return f"<i>{fmt('Eniyum ningal varum ennu pratheekshikkunnu, orupaad nanni.')}</i>"
+    return f"<i>“{fmt('We hope to see you again. Thank you so much for your support!')}” ❤️</i>"
 
 
 def start_keyboard(bot_username: str) -> InlineKeyboardMarkup:

@@ -241,6 +241,8 @@ async def cb_ann_send_now(call: CallbackQuery) -> None:
             text=announcement_text(body),
             reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
         )
+        from database.db import protect_message
+        await protect_message(chat_id, sent.message_id)
         await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
         await update_group_field(chat_id, "last_announce_at", int(time.time()))
         await call.answer("Sent to group with Surprise button!", show_alert=True)

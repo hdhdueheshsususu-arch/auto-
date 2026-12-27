@@ -7,7 +7,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from config import BOT_USERNAME, OWNER_ID
-from database.db import ensure_group, get_all_user_ids, get_stats, track_message, update_group_field
+from database.db import ensure_group, get_all_user_ids, get_stats, protect_message, track_message, update_group_field
 from handlers.settings import _is_admin, open_group_selector
 from utils.fonts import announcement_keyboard, announcement_text, fmt
 from utils.imdb import format_movie_card, lookup_movie
@@ -77,8 +77,9 @@ async def cmd_announce_now(message: Message) -> None:
     me = await message.bot.get_me()
     sent = await message.answer(
         announcement_text(body),
-        reply_markup=announcement_keyboard(BOT_USERNAME or me.username or ""),
+        reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
     )
+    await protect_message(message.chat.id, sent.message_id)
     await update_group_field(message.chat.id, "last_announce_msg_id", sent.message_id)
     await update_group_field(message.chat.id, "last_announce_at", int(time.time()))
 
@@ -163,18 +164,22 @@ async def cmd_broadcast(message: Message, command: CommandObject) -> None:
     for uid in user_ids:
         try:
             if reply_msg:
-                await reply_msg.copy_to(chat_id=uid)
+                sent = await reply_msg.copy_to(chat_id=uid)
             else:
-                await message.bot.send_message(chat_id=uid, text=target_text)
+                sent = await message.bot.send_message(chat_id=uid, text=target_text)
+            if getattr(sent, "message_id", None):
+                await protect_message(uid, sent.message_id)
             sent_ok += 1
             await asyncio.sleep(0.05)
         except TelegramRetryAfter as exc:
             await asyncio.sleep(exc.retry_after)
             try:
                 if reply_msg:
-                    await reply_msg.copy_to(chat_id=uid)
+                    sent = await reply_msg.copy_to(chat_id=uid)
                 else:
-                    await message.bot.send_message(chat_id=uid, text=target_text)
+                    sent = await message.bot.send_message(chat_id=uid, text=target_text)
+                if getattr(sent, "message_id", None):
+                    await protect_message(uid, sent.message_id)
                 sent_ok += 1
             except Exception:
                 failed += 1
