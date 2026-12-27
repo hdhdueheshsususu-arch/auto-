@@ -102,13 +102,14 @@ async def _run_auto_announcements(bot: Bot) -> None:
     groups = await get_all_groups()
     if not groups:
         return
-    username = BOT_USERNAME
+    username = ""
+    try:
+        me = await bot.get_me()
+        username = me.username or ""
+    except Exception:
+        username = BOT_USERNAME
     if not username:
-        try:
-            me = await bot.get_me()
-            username = me.username or ""
-        except Exception:
-            username = ""
+        username = BOT_USERNAME
     kb = announcement_keyboard(username)
 
     for g in groups:

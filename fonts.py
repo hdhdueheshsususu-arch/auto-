@@ -132,7 +132,11 @@ def announcement_text(body: str) -> str:
 
 
 def announcement_keyboard(bot_username: str) -> InlineKeyboardMarkup:
-    url = f"https://t.me/{bot_username}?start=surprise" if bot_username else "https://t.me/"
+    clean = (bot_username or "").strip().lstrip("@").strip()
+    if not clean or clean.lower() == "yourbotusername":
+        url = "https://t.me/"
+    else:
+        url = f"https://t.me/{clean}?start=surprise"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [

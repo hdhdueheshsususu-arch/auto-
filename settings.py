@@ -212,9 +212,12 @@ async def receive_announcement_dm(message: Message, state: FSMContext) -> None:
     await update_group_field(chat_id, "announce_text", body)
     await update_group_field(chat_id, "announce_enabled", 1)
 
+    me = await message.bot.get_me()
+    from utils.fonts import announcement_keyboard
     await message.answer(
         f"<b>✓ {fmt('Announcement Saved For')} {escape(title)}</b>\n\n"
-        + announcement_text(body)
+        + announcement_text(body),
+        reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
     )
     await _render_group_panel(message, chat_id)
 
@@ -236,7 +239,7 @@ async def cb_ann_send_now(call: CallbackQuery) -> None:
         sent = await call.bot.send_message(
             chat_id=chat_id,
             text=announcement_text(body),
-            reply_markup=announcement_keyboard(BOT_USERNAME or me.username or ""),
+            reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
         )
         await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
         await update_group_field(chat_id, "last_announce_at", int(time.time()))
