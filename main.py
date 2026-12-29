@@ -13,8 +13,7 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN, BRAND_NAME
-from database.db import init_db
-from database.mongo import close_mongo
+from database.db import close_mongo, init_db
 from handlers import admin, settings, start
 from utils.scheduler import start_background_tasks
 
