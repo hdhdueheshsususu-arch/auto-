@@ -1,1080 +1,1280 @@
-import io
-import math
-from pathlib import Path
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+import asyncio
+import logging
+import os
+import time
+from typing import Any
+import aiosqlite
 
-from config import BOT_DP_PATH, BOT_USERNAME, BRAND_NAME, BRAND_SUBTITLE
+from config import (
+    DATABASE_PATH,
+    DEFAULT_ANNOUNCE_INTERVAL,
+    DEFAULT_CLEAN_INTERVAL,
+    MONGO_DB_NAME,
+    MONGO_URI,
+    MONGO_USERS_COLLECTION,
+)
 
-_WELCOME_GIF_CACHE: bytes | None = None
+logger = logging.getLogger("versora.mongo")
+
+_client: Any = None
+_db: Any = None
+_users_col: Any = None
+_groups_col: Any = None
+_watchlists_col: Any = None
+_nextwatch_col: Any = None
+
+_FALLBACK_COLLECTIONS = ("users", "user", "members", "col", "subscribers")
+_ID_FIELDS = ("user_id", "id", "tg_id", "telegram_id", "chat_id", "_id")
 
 
-def _load_font(size: int, bold: bool = False):
-    """Find a crisp TrueType font on Linux/Windows; fall back to Pillow>=10.1 scalable font."""
-    candidates = (
-        [
-            "assets/font_bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSerifBold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-            "arialbd.ttf",
-        ]
-        if bold
-        else [
-            "assets/font_regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "arial.ttf",
-        ]
-    )
-    for path in candidates:
-        try:
-            return ImageFont.truetype(path, size)
-        except Exception:
+def _extract_user_id(doc: dict) -> int | None:
+    for field in _ID_FIELDS:
+        val = doc.get(field)
+        if val is None or isinstance(val, bool):
             continue
+        if isinstance(val, int) and val > 0:
+            return val
+        if isinstance(val, str) and val.isdigit():
+            parsed = int(val)
+            if parsed > 0:
+                return parsed
+    return None
+
+
+async def _pick_users_collection(db) -> Any:
+    """Use MONGO_USERS_COLLECTION if populated, otherwise scan common Telegram bot collection names."""
     try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
+        names = await db.list_collection_names()
+    except Exception:
+        return db[MONGO_USERS_COLLECTION]
+
+    if MONGO_USERS_COLLECTION in names:
+        col = db[MONGO_USERS_COLLECTION]
+        try:
+            if await col.estimated_document_count() > 0:
+                return col
+        except Exception:
+            return col
+
+    for candidate in _FALLBACK_COLLECTIONS:
+        if candidate in names:
+            col = db[candidate]
+            try:
+                if await col.estimated_document_count() > 0:
+                    return col
+            except Exception:
+                continue
+
+    return db[MONGO_USERS_COLLECTION]
 
 
-def _make_radial_backdrop(W: int, H: int, cx: int, cy: int) -> Image.Image:
-    """Rich obsidian velvet backdrop with warm champagne-gold radial halo behind the DP."""
-    # Render at 1/4 size then upscale smoothly for instant speed and silky gradients
-    sw, sh = W // 4, H // 4
-    scx, scy = cx / 4.0, cy / 4.0
-    img = Image.new("RGB", (sw, sh))
-    px = img.load()
-    max_d = math.hypot(sw, sh)
-    for y in range(sh):
-        for x in range(sw):
-            # Subtle diagonal dark velvet base
-            base_t = (x / sw) * 0.45 + (y / sh) * 0.55
-            r = 8 + 10 * (1.0 - base_t)
-            g = 9 + 9 * (1.0 - base_t)
-            b = 14 + 12 * (1.0 - base_t)
+async def init_mongo() -> bool:
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col
+    if not MONGO_URI:
+        logger.info("MONGO_URI not set — using local SQLite only.")
+        return False
 
-            # Warm champagne-gold glow centered behind the rotating DP
-            d = math.hypot(x - scx, y - scy) / (max_d * 0.42)
-            if d < 1.0:
-                glow = (1.0 - d) ** 2.1
-                r += 78 * glow
-                g += 58 * glow
-                b += 26 * glow
+    try:
+        from motor.motor_asyncio import AsyncIOMotorClient
+    except ImportError:
+        logger.warning("motor package missing — run: pip install motor dnspython certifi")
+        return False
 
-            # Faint secondary glow behind the right-side typography
-            d2 = math.hypot(x - sw * 0.72, y - sh * 0.48) / (max_d * 0.5)
-            if d2 < 1.0:
-                glow2 = (1.0 - d2) ** 2.4
-                r += 24 * glow2
-                g += 19 * glow2
-                b += 10 * glow2
+    client_kwargs: dict[str, Any] = {
+        "serverSelectionTimeoutMS": 20000,
+        "connectTimeoutMS": 20000,
+        "socketTimeoutMS": 20000,
+        "retryWrites": True,
+    }
+    try:
+        import certifi
+        client_kwargs["tlsCAFile"] = certifi.where()
+    except ImportError:
+        pass
 
-            px[x, y] = (
-                int(min(255, max(0, r))),
-                int(min(255, max(0, g))),
-                int(min(255, max(0, b))),
+    client = None
+    last_exc: Exception | None = None
+    for attempt in (1, 2):
+        try:
+            client = AsyncIOMotorClient(MONGO_URI, **client_kwargs)
+            await client.admin.command("ping")
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                client = None
+            if attempt == 1:
+                logger.warning("MongoDB ping attempt 1 timed out — retrying in 3s...")
+                await asyncio.sleep(3)
+
+    if last_exc is not None or client is None:
+        logger.warning(
+            "MongoDB connection failed (falling back to SQLite): %s — "
+            "Check Atlas Cluster status (Resume if Paused) and Network Access 0.0.0.0/0 Active.",
+            last_exc,
+        )
+        _client = None
+        _db = None
+        _users_col = None
+        _groups_col = None
+        _watchlists_col = None
+        _nextwatch_col = None
+        return False
+
+    try:
+
+        db = None
+        if MONGO_DB_NAME:
+            db = client[MONGO_DB_NAME]
+        else:
+            try:
+                db = client.get_default_database()
+            except Exception:
+                db = None
+
+        if db is None:
+            # Scan ALL non-system databases to pick the populated users collection automatically
+            best_db = None
+            best_count = -1
+            all_dbs = await client.list_database_names()
+            for name in all_dbs:
+                if name in ("admin", "local", "config"):
+                    continue
+                candidate_db = client[name]
+                cols = await candidate_db.list_collection_names()
+                for c in cols:
+                    if c == MONGO_USERS_COLLECTION or c in _FALLBACK_COLLECTIONS:
+                        try:
+                            cnt = await candidate_db[c].estimated_document_count()
+                        except Exception:
+                            cnt = 0
+                        if cnt > best_count:
+                            best_count = cnt
+                            best_db = candidate_db
+            db = best_db if best_db is not None else client["versora"]
+
+        col = await _pick_users_collection(db)
+        _client = client
+        _db = db
+        _users_col = col
+        _groups_col = db["groups"]
+        _watchlists_col = db["watchlists"]
+        _nextwatch_col = db["nextwatch"]
+        try:
+            est_count = await col.estimated_document_count()
+        except Exception:
+            est_count = 0
+        await _restore_groups_from_mongo()
+        await _restore_watchlists_from_mongo()
+        await _restore_nextwatch_from_mongo()
+        try:
+            grp_count = await _groups_col.estimated_document_count()
+        except Exception:
+            grp_count = 0
+        logger.info(
+            "MongoDB connected: db=%s collection=%s (%d members, %d groups)",
+            db.name,
+            col.name,
+            est_count,
+            grp_count,
+        )
+        if est_count == 0:
+            summary = await list_mongo_collections()
+            if summary:
+                logger.info("MongoDB collections found: %s", ", ".join(summary))
+        return True
+    except Exception as exc:
+        logger.warning("MongoDB connection failed (falling back to SQLite): %s", exc)
+        _client = None
+        _db = None
+        _users_col = None
+        _groups_col = None
+        _watchlists_col = None
+        _nextwatch_col = None
+        return False
+
+
+async def _restore_groups_from_mongo() -> None:
+    """Restore saved groups and their settings from MongoDB into local SQLite on startup."""
+    if _groups_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _groups_col.find({}):
+            cid = doc.get("chat_id")
+            if not cid:
+                continue
+            rows.append(
+                (
+                    int(cid),
+                    str(doc.get("title") or "Group"),
+                    int(doc.get("clean_enabled") or 0),
+                    int(doc.get("clean_interval") or DEFAULT_CLEAN_INTERVAL or 60),
+                    int(doc.get("announce_enabled") or 0),
+                    int(doc.get("announce_interval") or DEFAULT_ANNOUNCE_INTERVAL or 1),
+                    str(doc.get("announce_text") or ""),
+                    int(doc.get("delete_prev_announce") or 0),
+                    int(doc.get("last_announce_msg_id") or 0),
+                    int(doc.get("last_announce_at") or 0),
+                    int(doc.get("instant_delete_enabled") or 0),
+                    max(1, int(doc.get("instant_delete_seconds") or 2)),
+                )
             )
-    return img.resize((W, H), Image.Resampling.BICUBIC)
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    """
+                    INSERT OR IGNORE INTO groups (
+                        chat_id, title, clean_enabled, clean_interval,
+                        announce_enabled, announce_interval, announce_text,
+                        delete_prev_announce, last_announce_msg_id, last_announce_at,
+                        instant_delete_enabled, instant_delete_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Restore groups from Mongo skipped: %s", exc)
 
 
-def _make_monogram_avatar(name: str, size: int) -> Image.Image:
-    """Luxury gold-rimmed metallic monogram medallion safe at ANY size (e.g. 24px badge to 240px DP)."""
-    s = max(16, int(size))
-    ss = s * 2
-    avatar = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(avatar)
-    draw.ellipse((0, 0, ss - 1, ss - 1), fill=(26, 20, 14, 255))
-    pad1 = max(2, int(ss * 0.055))
-    pad2 = max(pad1 + 3, int(ss * 0.115))
-    w1 = max(2, int(ss * 0.03))
-    w2 = max(1, int(ss * 0.015))
-    if ss - pad1 - 1 > pad1:
-        draw.ellipse((pad1, pad1, ss - pad1 - 1, ss - pad1 - 1), outline=(212, 175, 110, 225), width=w1)
-    if ss - pad2 - 1 > pad2:
-        draw.ellipse((pad2, pad2, ss - pad2 - 1, ss - pad2 - 1), outline=(245, 225, 178, 105), width=w2)
-    initial = (name.strip() or "V")[0].upper()
-    font = _load_font(max(10, int(ss * 0.46)), bold=True)
-    bbox = draw.textbbox((0, 0), initial, font=font)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    draw.text(
-        ((ss - tw) / 2 - bbox[0], (ss - th) / 2 - bbox[1]),
-        initial,
-        font=font,
-        fill=(245, 225, 178, 255),
-    )
-    return avatar.resize((s, s), Image.Resampling.LANCZOS)
+async def _sync_group_to_mongo(group: dict) -> None:
+    if _groups_col is None or not group.get("chat_id"):
+        return
+    try:
+        payload = dict(group)
+        payload.pop("_id", None)
+        await _groups_col.update_one(
+            {"chat_id": int(group["chat_id"])},
+            {"$set": payload},
+            upsert=True,
+        )
+    except Exception as exc:
+        logger.debug("Sync group to Mongo skipped: %s", exc)
 
 
-def _circle_crop(img: Image.Image, size: int) -> Image.Image:
-    """Crop any Telegram DP photo to a razor-sharp anti-aliased circle."""
-    rgb = img.convert("RGB")
-    w, h = rgb.size
-    side = min(w, h)
-    left = (w - side) // 2
-    top = (h - side) // 2
-    rgb = rgb.crop((left, top, left + side, top + side))
-
-    # 2x supersampled mask for silky circular edge
-    ss = size * 2
-    rgb_hi = rgb.resize((ss, ss), Image.Resampling.LANCZOS)
-    mask_hi = Image.new("L", (ss, ss), 0)
-    ImageDraw.Draw(mask_hi).ellipse((2, 2, ss - 3, ss - 3), fill=255)
-    mask = mask_hi.resize((size, size), Image.Resampling.LANCZOS)
-
-    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    out.paste(rgb_hi.resize((size, size), Image.Resampling.LANCZOS), (0, 0), mask)
+async def list_mongo_collections() -> list[str]:
+    if _client is None:
+        return []
+    out: list[str] = []
+    try:
+        all_dbs = await _client.list_database_names()
+        for name in all_dbs:
+            if name in ("admin", "local", "config"):
+                continue
+            cdb = _client[name]
+            for cname in await cdb.list_collection_names():
+                try:
+                    cnt = await cdb[cname].estimated_document_count()
+                except Exception:
+                    cnt = 0
+                out.append(f"{name}.{cname} ({cnt})")
+    except Exception as exc:
+        logger.debug("list_mongo_collections error: %s", exc)
     return out
 
 
-def _draw_lux_frame(draw: ImageDraw.ImageDraw, W: int, H: int) -> None:
-    gold = (212, 175, 110, 220)
-    gold_soft = (212, 175, 110, 80)
-    gold_bright = (247, 228, 184, 255)
-    pad = 24
-    draw.rounded_rectangle((pad, pad, W - pad, H - pad), radius=18, outline=gold_soft, width=2)
-    draw.rounded_rectangle((pad + 7, pad + 7, W - pad - 7, H - pad - 7), radius=14, outline=(212, 175, 110, 42), width=1)
-    arm = 32
-    for cx, cy, sx, sy in (
-        (pad, pad, 1, 1),
-        (W - pad, pad, -1, 1),
-        (pad, H - pad, 1, -1),
-        (W - pad, H - pad, -1, -1),
-    ):
-        draw.line((cx, cy, cx + sx * arm, cy), fill=gold, width=3)
-        draw.line((cx, cy, cx, cy + sy * arm), fill=gold, width=3)
-        draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=gold_bright)
+async def import_user_ids_bulk(user_ids: list[int]) -> int:
+    """Save a batch of old Telegram user IDs permanently into SQLite AND MongoDB."""
+    clean_ids = sorted({int(uid) for uid in user_ids if int(uid) > 0})
+    if not clean_ids:
+        return 0
+    now = int(time.time())
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.executemany(
+            """
+            INSERT OR IGNORE INTO users (user_id, first_name, username, joined_at)
+            VALUES (?, '', '', ?)
+            """,
+            [(uid, now) for uid in clean_ids],
+        )
+        await db.commit()
+    if _users_col is not None:
+        for uid in clean_ids:
+            await upsert_mongo_user(uid, "", "")
+    return len(clean_ids)
 
 
-def _load_brand_dp(size: int) -> Image.Image:
-    """Load Versora's official circular Identity DP (falls back cleanly to gold monogram)."""
-    candidates = [
-        Path(BOT_DP_PATH),
-        Path("assets/versora_bot_dp.jpg"),
-        Path("assets/versora_platinum_dp.jpg"),
-    ]
-    for path in candidates:
-        if path.exists():
-            try:
-                raw = Image.open(path)
-                return _circle_crop(raw, size)
-            except Exception:
+def is_mongo_connected() -> bool:
+    return _users_col is not None
+
+
+async def get_mongo_info() -> dict:
+    if _users_col is None or _db is None:
+        return {"connected": False, "db": "", "collection": ""}
+    return {"connected": True, "db": _db.name, "collection": _users_col.name}
+
+
+async def upsert_mongo_user(user_id: int, first_name: str, username: str | None) -> None:
+    if _users_col is None:
+        return
+    try:
+        uid = int(user_id)
+        now = int(time.time())
+        existing = await _users_col.find_one(
+            {"$or": [{"user_id": uid}, {"id": uid}, {"_id": uid}, {"tg_id": uid}]},
+            {"_id": 1},
+        )
+        if existing:
+            await _users_col.update_one(
+                {"_id": existing["_id"]},
+                {
+                    "$set": {
+                        "first_name": first_name or "",
+                        "username": username or "",
+                        "last_seen": now,
+                    }
+                },
+            )
+        else:
+            await _users_col.insert_one(
+                {
+                    "user_id": uid,
+                    "first_name": first_name or "",
+                    "username": username or "",
+                    "joined_at": now,
+                    "last_seen": now,
+                }
+            )
+    except Exception as exc:
+        logger.debug("Mongo upsert skipped for %s: %s", user_id, exc)
+
+
+_USER_COL_KEYWORDS = ("user", "member", "sub", "client", "col")
+
+
+async def _read_ids_from_col(col, projection: dict) -> set[int]:
+    ids: set[int] = set()
+    try:
+        cursor = col.find({}, projection)
+        async for doc in cursor:
+            uid = _extract_user_id(doc)
+            if uid:
+                ids.add(uid)
+    except Exception as exc:
+        logger.debug("Mongo read skip on %s: %s", getattr(col, "name", "?"), exc)
+    return ids
+
+
+async def get_mongo_user_ids() -> set[int]:
+    """Merge unique user IDs from the active users collection AND any old user/member collections in the cluster."""
+    if _users_col is None:
+        return set()
+    projection = {field: 1 for field in _ID_FIELDS}
+    ids = await _read_ids_from_col(_users_col, projection)
+
+    if _client is not None and not MONGO_DB_NAME:
+        try:
+            active_db = _db.name if _db is not None else ""
+            active_col = _users_col.name
+            for db_name in await _client.list_database_names():
+                if db_name in ("admin", "local", "config"):
+                    continue
+                cdb = _client[db_name]
+                for cname in await cdb.list_collection_names():
+                    if db_name == active_db and cname == active_col:
+                        continue
+                    low = cname.lower()
+                    if cname == MONGO_USERS_COLLECTION or any(k in low for k in _USER_COL_KEYWORDS):
+                        ids |= await _read_ids_from_col(cdb[cname], projection)
+        except Exception as exc:
+            logger.debug("Mongo cluster merge skip: %s", exc)
+    return ids
+
+
+async def close_mongo() -> None:
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col
+    if _client is not None:
+        try:
+            _client.close()
+        except Exception:
+            pass
+    _client = None
+    _db = None
+    _users_col = None
+    _groups_col = None
+    _watchlists_col = None
+    _nextwatch_col = None
+
+
+async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
+    """Safely add new columns to an existing SQLite table without losing old data."""
+    cur = await db.execute(f"PRAGMA table_info({table})")
+    existing = {row[1] for row in await cur.fetchall()}
+    for col_name, col_def in columns.items():
+        if col_name not in existing:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+
+async def init_db() -> None:
+    os.makedirs(os.path.dirname(DATABASE_PATH) or ".", exist_ok=True)
+    clean_default = int(DEFAULT_CLEAN_INTERVAL or 60)
+    announce_default = int(DEFAULT_ANNOUNCE_INTERVAL or 1)
+
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("PRAGMA journal_mode=WAL;")
+
+        # Preserved legacy movies table from your original db.py
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS movies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                title TEXT NOT NULL,
+                link TEXT,
+                poster TEXT,
+                description TEXT
+            )
+            """
+        )
+
+        # Users table for /stats
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                first_name TEXT,
+                username TEXT,
+                joined_at INTEGER
+            )
+            """
+        )
+
+        # Groups table (backward-compatible with original db.py + upgraded DM controls)
+        await db.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS groups (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT,
+                clean_enabled INTEGER DEFAULT 0,
+                clean_interval INTEGER DEFAULT {clean_default},
+                announce_enabled INTEGER DEFAULT 0,
+                announce_interval INTEGER DEFAULT {announce_default},
+                announce_text TEXT DEFAULT '',
+                delete_prev_announce INTEGER DEFAULT 0,
+                last_announcement_id INTEGER,
+                last_announce_msg_id INTEGER DEFAULT 0,
+                last_announce_at INTEGER DEFAULT 0,
+                instant_delete_enabled INTEGER DEFAULT 0,
+                instant_delete_seconds INTEGER DEFAULT 2
+            )
+            """
+        )
+
+        # Protected broadcast / announcement messages (NEVER auto-deleted)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS protected_messages (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            )
+            """
+        )
+
+        # Cached movie lookups for compact <=64-byte Telegram callback_data
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS movie_cache (
+                movie_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                year TEXT,
+                genre TEXT,
+                plot TEXT,
+                poster TEXT,
+                imdb_id TEXT,
+                lb_url TEXT,
+                updated_at INTEGER
+            )
+            """
+        )
+
+        # User personal Watched / Watchlist (synced permanently to MongoDB watchlists)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watchlists (
+                user_id INTEGER NOT NULL,
+                movie_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                year TEXT,
+                genre TEXT,
+                plot TEXT,
+                poster TEXT,
+                imdb_id TEXT,
+                lb_url TEXT,
+                stars INTEGER NOT NULL,
+                rated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, movie_key)
+            )
+            """
+        )
+
+        # User personal Next Watch / Watch Later queue (synced permanently to MongoDB nextwatch)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS nextwatch (
+                user_id INTEGER NOT NULL,
+                movie_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                year TEXT,
+                genre TEXT,
+                plot TEXT,
+                poster TEXT,
+                imdb_id TEXT,
+                lb_url TEXT,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, movie_key)
+            )
+            """
+        )
+
+        # Auto-migrate existing movie_bot.db files from your old db.py
+        await _ensure_columns(
+            db,
+            "groups",
+            {
+                "clean_interval": f"INTEGER DEFAULT {clean_default}",
+                "announce_text": "TEXT DEFAULT ''",
+                "delete_prev_announce": "INTEGER DEFAULT 0",
+                "last_announcement_id": "INTEGER",
+                "last_announce_msg_id": "INTEGER DEFAULT 0",
+                "last_announce_at": "INTEGER DEFAULT 0",
+                "instant_delete_enabled": "INTEGER DEFAULT 0",
+                "instant_delete_seconds": "INTEGER DEFAULT 2",
+            },
+        )
+
+        # Copy legacy last_announcement_id into last_announce_msg_id if present
+        await db.execute(
+            """
+            UPDATE groups
+            SET last_announce_msg_id = last_announcement_id
+            WHERE (last_announce_msg_id IS NULL OR last_announce_msg_id = 0)
+              AND last_announcement_id IS NOT NULL
+            """
+        )
+
+        # Auto Clean delete queue
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tracked_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                delete_after INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tracked_due ON tracked_messages(delete_after)"
+        )
+
+        # 10-minute Surprise DM clean + animated Thanks banner queue
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dm_farewells (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                delete_msg_ids TEXT NOT NULL,
+                run_after INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_farewells_due ON dm_farewells(run_after)"
+        )
+        await db.commit()
+
+    await init_mongo()
+
+
+async def save_group(chat_id: int, title: str = "Group") -> None:
+    """Backward-compatible helper from your original db.py."""
+    await ensure_group(chat_id, title)
+
+
+async def upsert_user(user_id: int, first_name: str, username: str | None) -> None:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO users (user_id, first_name, username, joined_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                first_name = excluded.first_name,
+                username = excluded.username
+            """,
+            (user_id, first_name, username or "", int(time.time())),
+        )
+        await db.commit()
+    await upsert_mongo_user(user_id, first_name, username)
+
+
+async def ensure_group(chat_id: int, title: str = "Group") -> dict:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute(
+            """
+            INSERT INTO groups (chat_id, title, clean_interval, announce_interval)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title
+            """,
+            (chat_id, title, int(DEFAULT_CLEAN_INTERVAL or 60), int(DEFAULT_ANNOUNCE_INTERVAL or 1)),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM groups WHERE chat_id = ?", (chat_id,))
+        row = await cur.fetchone()
+        group = dict(row) if row else {}
+    if group:
+        await _sync_group_to_mongo(group)
+    return group
+
+
+_GROUP_CACHE_VERSION: int = 0
+
+
+def get_groups_cache_version() -> int:
+    return _GROUP_CACHE_VERSION
+
+
+def _bump_group_cache_version() -> None:
+    global _GROUP_CACHE_VERSION
+    _GROUP_CACHE_VERSION += 1
+
+
+async def update_group_field(chat_id: int, field: str, value) -> None:
+    allowed = {
+        "clean_enabled",
+        "clean_interval",
+        "announce_enabled",
+        "announce_interval",
+        "announce_text",
+        "delete_prev_announce",
+        "last_announcement_id",
+        "last_announce_msg_id",
+        "last_announce_at",
+        "instant_delete_enabled",
+        "instant_delete_seconds",
+    }
+    if field not in allowed:
+        raise ValueError(f"Unsupported field: {field}")
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(f"UPDATE groups SET {field} = ? WHERE chat_id = ?", (value, chat_id))
+        if field == "last_announce_msg_id":
+            await db.execute(
+                "UPDATE groups SET last_announcement_id = ? WHERE chat_id = ?",
+                (value, chat_id),
+            )
+        await db.commit()
+    _bump_group_cache_version()
+    if _groups_col is not None:
+        try:
+            await _groups_col.update_one(
+                {"chat_id": int(chat_id)},
+                {"$set": {field: value, "chat_id": int(chat_id)}},
+                upsert=True,
+            )
+        except Exception:
+            pass
+
+
+async def set_all_groups_instant_delete(enabled: int, seconds: int = 2) -> int:
+    """Enable or disable 2-second member auto-delete across ALL connected groups (Owner Panel)."""
+    val = 1 if enabled else 0
+    sec = max(1, min(60, int(seconds or 2)))
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute(
+            "UPDATE groups SET instant_delete_enabled = ?, instant_delete_seconds = ?",
+            (val, sec),
+        )
+        await db.commit()
+        changed = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+    _bump_group_cache_version()
+    if _groups_col is not None:
+        try:
+            await _groups_col.update_many(
+                {},
+                {"$set": {"instant_delete_enabled": val, "instant_delete_seconds": sec}},
+            )
+        except Exception as exc:
+            logger.debug("Sync set_all_groups_instant_delete to Mongo skipped: %s", exc)
+    return changed
+
+
+async def get_group(chat_id: int) -> dict | None:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM groups WHERE chat_id = ?", (chat_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def delete_group(chat_id: int) -> None:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("DELETE FROM groups WHERE chat_id = ?", (chat_id,))
+        await db.commit()
+    _bump_group_cache_version()
+    if _groups_col is not None:
+        try:
+            await _groups_col.delete_one({"chat_id": int(chat_id)})
+        except Exception:
+            pass
+
+
+async def get_all_groups() -> list[dict]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM groups ORDER BY title COLLATE NOCASE ASC")
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def protect_message(chat_id: int, message_id: int) -> None:
+    """Mark a broadcast/announcement message so Auto Clean NEVER deletes it."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO protected_messages (chat_id, message_id) VALUES (?, ?)",
+            (chat_id, message_id),
+        )
+        await db.execute(
+            "DELETE FROM tracked_messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+        await db.commit()
+
+
+async def unprotect_message(chat_id: int, message_id: int) -> None:
+    """Remove protection when a newer group broadcast replaces an older one."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "DELETE FROM protected_messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+        await db.commit()
+
+
+async def is_message_protected(chat_id: int, message_id: int) -> bool:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute(
+            "SELECT 1 FROM protected_messages WHERE chat_id = ? AND message_id = ? LIMIT 1",
+            (chat_id, message_id),
+        )
+        return (await cur.fetchone()) is not None
+
+
+async def track_message(chat_id: int, message_id: int, delay_minutes: int) -> None:
+    if await is_message_protected(chat_id, message_id):
+        return
+    delete_after = int(time.time()) + max(1, delay_minutes) * 60
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO tracked_messages (chat_id, message_id, delete_after) VALUES (?, ?, ?)",
+            (chat_id, message_id, delete_after),
+        )
+        await db.commit()
+
+
+async def fetch_due_messages(limit: int = 80) -> list[dict]:
+    now = int(time.time())
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT id, chat_id, message_id FROM tracked_messages WHERE delete_after <= ? LIMIT ?",
+            (now, limit),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def delete_tracked_ids(ids: list[int]) -> None:
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(f"DELETE FROM tracked_messages WHERE id IN ({placeholders})", ids)
+        await db.commit()
+
+
+async def _get_sqlite_user_ids() -> set[int]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute("SELECT user_id FROM users")
+        rows = await cur.fetchall()
+        return {int(r[0]) for r in rows if r and r[0]}
+
+
+async def get_all_user_ids() -> list[int]:
+    """Merge unique user IDs from BOTH local SQLite and old MongoDB members."""
+    sqlite_ids = await _get_sqlite_user_ids()
+    mongo_ids = await get_mongo_user_ids()
+    return sorted(sqlite_ids | mongo_ids)
+
+
+async def schedule_dm_farewell(chat_id: int, message_ids: list[int], delay_minutes: int = 10) -> None:
+    run_after = int(time.time()) + max(1, delay_minutes) * 60
+    ids_csv = ",".join(str(int(mid)) for mid in message_ids if mid)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO dm_farewells (chat_id, delete_msg_ids, run_after) VALUES (?, ?, ?)",
+            (chat_id, ids_csv, run_after),
+        )
+        await db.commit()
+
+
+async def fetch_due_farewells(limit: int = 40) -> list[dict]:
+    now = int(time.time())
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT id, chat_id, delete_msg_ids FROM dm_farewells WHERE run_after <= ? LIMIT ?",
+            (now, limit),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def delete_farewell_ids(ids: list[int]) -> None:
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(f"DELETE FROM dm_farewells WHERE id IN ({placeholders})", ids)
+        await db.commit()
+
+
+async def get_stats() -> dict:
+    sqlite_ids = await _get_sqlite_user_ids()
+    mongo_ids = await get_mongo_user_ids()
+    mongo_info = await get_mongo_info()
+    total_unique = len(sqlite_ids | mongo_ids)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        g = await (await db.execute("SELECT COUNT(*) FROM groups")).fetchone()
+        m = await (await db.execute("SELECT COUNT(*) FROM movies")).fetchone()
+        q = await (await db.execute("SELECT COUNT(*) FROM tracked_messages")).fetchone()
+        return {
+            "users": total_unique,
+            "sqlite_users": len(sqlite_ids),
+            "mongo_users": len(mongo_ids),
+            "mongo_connected": mongo_info["connected"],
+            "mongo_source": f"{mongo_info['db']}.{mongo_info['collection']}" if mongo_info["connected"] else "",
+            "groups": g[0] if g else 0,
+            "movies": m[0] if m else 0,
+            "queued_deletes": q[0] if q else 0,
+        }
+
+
+async def _restore_watchlists_from_mongo() -> None:
+    """Restore users' starred Watchlist entries from MongoDB on startup."""
+    if _watchlists_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _watchlists_col.find({}):
+            uid = doc.get("user_id")
+            mkey = doc.get("movie_key")
+            title = doc.get("title")
+            stars = doc.get("stars")
+            if not uid or not mkey or not title:
                 continue
-    return _make_monogram_avatar(BRAND_NAME or "V", size)
+            rows.append(
+                (
+                    int(uid),
+                    str(mkey),
+                    str(title),
+                    str(doc.get("year") or "N/A"),
+                    str(doc.get("genre") or "Film"),
+                    str(doc.get("plot") or ""),
+                    str(doc.get("poster") or ""),
+                    str(doc.get("imdb_id") or ""),
+                    str(doc.get("lb_url") or ""),
+                    max(1, min(4, int(stars or 1))),
+                    int(doc.get("rated_at") or int(time.time())),
+                )
+            )
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    """
+                    INSERT OR REPLACE INTO watchlists (
+                        user_id, movie_key, title, year, genre, plot, poster,
+                        imdb_id, lb_url, stars, rated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Restore watchlists from Mongo skipped: %s", exc)
 
 
-def _draw_identity_watermark(
-    canvas: Image.Image,
-    brand_dp: Image.Image,
-    right_x: int,
-    center_y: int,
-    font,
-) -> Image.Image:
-    """Stamp a sleek obsidian pill with Versora's circular Identity DP + Bot Name & @username."""
-    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    bname = (BRAND_NAME or "VERSORA").upper()
-    handle = f"{bname}  ·  @{(BOT_USERNAME or 'multivoxbot').lstrip('@')}"
-    bb = draw.textbbox((0, 0), handle, font=font)
-    tw = bb[2] - bb[0]
-    th = bb[3] - bb[1]
-    dp_d = brand_dp.size[0]
-    pill_h = dp_d + 12
-    pill_w = dp_d + 16 + tw + 22
-    x2 = right_x
-    x1 = x2 - pill_w
-    y1 = center_y - pill_h // 2
-    y2 = center_y + pill_h // 2
+async def cache_movie(movie: dict) -> str:
+    """Cache searched movie metadata so star-button callback_data stays tiny (< 24 bytes)."""
+    import hashlib
 
-    draw.rounded_rectangle(
-        (x1, y1, x2, y2),
-        radius=pill_h // 2,
-        fill=(12, 14, 20, 222),
-        outline=(212, 175, 110, 155),
-        width=2,
-    )
-    canvas = Image.alpha_composite(canvas, overlay)
-
-    dp_x = x1 + 6
-    dp_y = y1 + 6
-    canvas.paste(brand_dp, (dp_x, dp_y), brand_dp)
-
-    top = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    td = ImageDraw.Draw(top)
-    td.ellipse((dp_x, dp_y, dp_x + dp_d, dp_y + dp_d), outline=(248, 229, 185, 240), width=2)
-    td.text((dp_x + dp_d + 14, center_y - th // 2 - bb[1]), handle, font=font, fill=(248, 229, 185, 255))
-    return Image.alpha_composite(canvas, top)
-
-
-def build_rotating_dp_gif(
-    full_name: str,
-    user_id: int,
-    dp_bytes: bytes | None = None,
-    username: str | None = None,
-) -> bytes:
-    """Create an ultra-luxury HD 960x540 looping GIF with rotating user DP + official Versora Identity DP."""
-    W, H = 960, 540
-    DP_SIZE = 240
-    DP_CX, DP_CY = 256, 266
-    FRAMES = 30
-
-    if dp_bytes:
-        try:
-            raw_img = Image.open(io.BytesIO(dp_bytes))
-            base_dp = _circle_crop(raw_img, DP_SIZE)
-        except Exception:
-            base_dp = _make_monogram_avatar(full_name, DP_SIZE)
+    raw_id = str(movie.get("imdb_id") or "").strip()
+    if raw_id.startswith("tt"):
+        movie_key = raw_id
     else:
-        base_dp = _make_monogram_avatar(full_name, DP_SIZE)
-
-    brand_badge = _load_brand_dp(38)
-
-    clean_name = (full_name.strip() or "VIP Member")[:22]
-    name_size = 52 if len(clean_name) <= 13 else (44 if len(clean_name) <= 17 else 36)
-    kicker_font = _load_font(20, bold=True)
-    name_font = _load_font(name_size, bold=True)
-    id_label_font = _load_font(20, bold=True)
-    id_font = _load_font(28, bold=True)
-    handle_font = _load_font(21, bold=False)
-    tag_font = _load_font(18, bold=False)
-    badge_font = _load_font(15, bold=True)
-
-    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY)
-    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(aura)
-    halo_r = DP_SIZE // 2 + 50
-    ad.ellipse(
-        (DP_CX - halo_r, DP_CY - halo_r, DP_CX + halo_r, DP_CY + halo_r),
-        fill=(212, 175, 110, 68),
-    )
-    aura = aura.filter(ImageFilter.GaussianBlur(30))
-
-    gold = (212, 175, 110, 255)
-    gold_light = (248, 229, 185, 255)
-    gold_dim = (212, 175, 110, 110)
-    ivory = (250, 246, 238, 255)
-    muted = (205, 198, 186, 232)
-
-    handle_text = f"@{username.lstrip('@')}" if username else "Verified Telegram Member"
-    frames: list[Image.Image] = []
-
-    for i in range(FRAMES):
-        t = i / FRAMES
-        angle = 360.0 * t
-        rad = math.radians(angle)
-
-        base = backdrop_rgb.convert("RGBA")
-        base = Image.alpha_composite(base, aura)
-
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        _draw_lux_frame(draw, W, H)
-
-        # Diagonal soft light sweep across the card
-        sweep_x = int(-260 + (W + 520) * ((t * 1.1) % 1.0))
-        sweep_poly = [
-            (sweep_x, 0),
-            (sweep_x + 130, 0),
-            (sweep_x - 140, H),
-            (sweep_x - 270, H),
-        ]
-        draw.polygon(sweep_poly, fill=(248, 229, 185, 16))
-
-        # Drifting champagne gold bokeh sparkles
-        for k in range(26):
-            px = int((k * 71 + i * 5) % (W - 70) + 35)
-            py = int(((k * 43) - i * 11) % (H - 70) + 35)
-            rr = 2 if k % 3 == 0 else 1
-            alpha = int(75 + 140 * abs(math.sin(rad + k * 0.9)))
-            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, alpha))
-
-        # Outer & inner counter-rotating metallic orbital arcs
-        outer_r = DP_SIZE // 2 + 36
-        draw.ellipse((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), outline=(212, 175, 110, 56), width=2)
-        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle, end=angle + 118, fill=gold_light, width=6)
-        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle + 180, end=angle + 298, fill=gold, width=6)
-
-        mid_r = DP_SIZE // 2 + 20
-        draw.arc((DP_CX - mid_r, DP_CY - mid_r, DP_CX + mid_r, DP_CY + mid_r), start=-angle * 2, end=-angle * 2 + 215, fill=gold_dim, width=3)
-
-        for offset in (0.0, math.pi):
-            ox = DP_CX + math.cos(rad + offset) * outer_r
-            oy = DP_CY + math.sin(rad + offset) * outer_r
-            draw.ellipse((ox - 10, oy - 10, ox + 10, oy + 10), fill=(248, 229, 185, 78))
-            draw.ellipse((ox - 5, oy - 5, ox + 5, oy + 5), fill=gold_light)
-
-        disc_r = DP_SIZE // 2 + 6
-        draw.ellipse((DP_CX - disc_r, DP_CY - disc_r, DP_CX + disc_r, DP_CY + disc_r), fill=(15, 16, 22, 255), outline=gold, width=5)
-
-        frame = Image.alpha_composite(base, overlay)
-
-        # Smoothly rotate circular user DP cleanly via alpha_composite (ZERO green square!)
-        dp_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        rotated_dp = base_dp.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False)
-        dp_layer.paste(rotated_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2))
-        frame = Image.alpha_composite(frame, dp_layer)
-
-        top_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        td = ImageDraw.Draw(top_layer)
-        bezel_r = DP_SIZE // 2 + 2
-        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
-
-        td.line((438, 108, 438, H - 122), fill=(212, 175, 110, 88), width=2)
-
-        rx = 478
-        td.text((rx, 104), f"{BRAND_NAME.upper()}  ·  VIP MEMBER CARD", font=kicker_font, fill=gold)
-        td.line((rx, 140, W - 58, 140), fill=gold_dim, width=2)
-
-        td.text((rx, 166), clean_name, font=name_font, fill=ivory)
-        td.text((rx, 232), handle_text, font=handle_font, fill=muted)
-
-        pill_y = 282
-        pill_h = 62
-        td.rounded_rectangle(
-            (rx, pill_y, W - 58, pill_y + pill_h),
-            radius=12,
-            fill=(20, 22, 30, 238),
-            outline=(212, 175, 110, 165),
-            width=2,
-        )
-        td.text((rx + 20, pill_y + 18), "ID", font=id_label_font, fill=gold)
-        td.line((rx + 56, pill_y + 14, rx + 56, pill_y + pill_h - 14), fill=gold_dim, width=2)
-        td.text((rx + 74, pill_y + 14), str(user_id), font=id_font, fill=gold_light)
-
-        td.text((rx, 372), "No Ads · Dedicated Updates Only", font=tag_font, fill=muted)
-
-        frame = Image.alpha_composite(frame, top_layer)
-
-        # Stamp official Versora Identity DP + @multivoxbot pill
-        frame = _draw_identity_watermark(frame, brand_badge, W - 54, H - 64, badge_font)
-
-        # CRITICAL: Always convert RGBA -> opaque RGB BEFORE GIF quantization (eliminates green/blue boxes!)
-        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
-
-    buf = io.BytesIO()
-    frames[0].save(
-        buf,
-        format="GIF",
-        save_all=True,
-        append_images=frames[1:],
-        duration=70,
-        loop=0,
-        optimize=True,
-    )
-    return buf.getvalue()
-
-
-def build_thanks_gif() -> bytes:
-    """Ultra-luxury HD 960x540 animated Thanks GIF with Versora's official Identity DP emblem."""
-    W, H = 960, 540
-    FRAMES = 28
-    DP_SIZE = 114
-    DP_CX, DP_CY = W // 2, 128
-
-    brand_dp = _load_brand_dp(DP_SIZE)
-    kicker_font = _load_font(19, bold=True)
-    main_font = _load_font(48, bold=True)
-    brand_font = _load_font(56, bold=True)
-    sig_font = _load_font(16, bold=True)
-
-    gold = (212, 175, 110, 255)
-    gold_light = (248, 229, 185, 255)
-
-    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY + 40)
-    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(aura)
-    ad.ellipse((DP_CX - 102, DP_CY - 102, DP_CX + 102, DP_CY + 102), fill=(212, 175, 110, 74))
-    aura = aura.filter(ImageFilter.GaussianBlur(26))
-
-    frames: list[Image.Image] = []
-    line1 = "THANKS FOR USING"
-    line2 = f"{BRAND_NAME.upper()} BOT"
-    sig = f"OFFICIAL  ·  @{(BOT_USERNAME or 'multivoxbot').lstrip('@')}"
-
-    for i in range(FRAMES):
-        t = i / FRAMES
-        angle = 360.0 * t
-        rad = math.radians(angle)
-        base = backdrop_rgb.convert("RGBA")
-        base = Image.alpha_composite(base, aura)
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        _draw_lux_frame(draw, W, H)
-
-        # Orbiting rings around the centered Versora Identity DP
-        orbit_r = DP_SIZE // 2 + 16
-        draw.ellipse((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), outline=(212, 175, 110, 62), width=2)
-        draw.arc((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), start=angle, end=angle + 115, fill=gold_light, width=4)
-        draw.arc((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), start=angle + 180, end=angle + 295, fill=gold, width=4)
-
-        for offset in (0.0, math.pi):
-            ox = DP_CX + math.cos(rad + offset) * orbit_r
-            oy = DP_CY + math.sin(rad + offset) * orbit_r
-            draw.ellipse((ox - 4, oy - 4, ox + 4, oy + 4), fill=gold_light)
-
-        half_w = int(250 + 38 * math.sin(rad))
-        draw.line((W // 2 - half_w, 252, W // 2 + half_w, 252), fill=gold, width=2)
-        draw.line((W // 2 - half_w, 424, W // 2 + half_w, 424), fill=gold, width=2)
-
-        # Soft diagonal sheen sweep
-        sweep_x = int(-240 + (W + 480) * ((t * 1.1) % 1.0))
-        draw.polygon(
-            [(sweep_x, 0), (sweep_x + 110, 0), (sweep_x - 130, H), (sweep_x - 240, H)],
-            fill=(248, 229, 185, 14),
-        )
-
-        for k in range(24):
-            px = int((k * 67 + i * 5) % (W - 70) + 35)
-            py = int(((k * 53) - i * 14) % (H - 70) + 35)
-            rr = 2 if k % 3 == 0 else 1
-            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, 155))
-
-        frame = Image.alpha_composite(base, overlay)
-        frame.paste(brand_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2), brand_dp)
-
-        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        td = ImageDraw.Draw(top)
-        bezel_r = DP_SIZE // 2 + 2
-        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
-
-        for txt, font, y, color in (
-            ("WITH GRATITUDE", kicker_font, 214, gold),
-            (line1, main_font, 274, gold_light),
-            (line2, brand_font, 338, gold),
-            (sig, sig_font, 452, (235, 226, 206, 220)),
-        ):
-            bb = td.textbbox((0, 0), txt, font=font)
-            tw = bb[2] - bb[0]
-            td.text(((W - tw) / 2, y), txt, font=font, fill=color)
-
-        frame = Image.alpha_composite(frame, top)
-        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
-
-    buf = io.BytesIO()
-    frames[0].save(
-        buf,
-        format="GIF",
-        save_all=True,
-        append_images=frames[1:],
-        duration=85,
-        loop=0,
-        optimize=True,
-    )
-    return buf.getvalue()
-
-
-def build_watchlist_gif(
-    full_name: str,
-    user_id: int,
-    dp_bytes: bytes | None = None,
-    username: str | None = None,
-    movies: list[dict] | None = None,
-) -> bytes:
-    """Ultra-luxury HD 960x540 animated /watchlist GIF with rotating user DP, movie count & official Versora Identity DP."""
-    W, H = 960, 540
-    DP_SIZE = 228
-    DP_CX, DP_CY = 228, 266
-    FRAMES = 28
-
-    if dp_bytes:
-        try:
-            raw_img = Image.open(io.BytesIO(dp_bytes))
-            base_dp = _circle_crop(raw_img, DP_SIZE)
-        except Exception:
-            base_dp = _make_monogram_avatar(full_name, DP_SIZE)
-    else:
-        base_dp = _make_monogram_avatar(full_name, DP_SIZE)
-
-    brand_badge = _load_brand_dp(36)
-    items = list(movies or [])
-    count = len(items)
-    avg_stars = round(sum(int(m.get("stars") or 0) for m in items) / count, 1) if count else 0.0
-
-    clean_name = (full_name.strip() or "Cinephile")[:20]
-    name_size = 44 if len(clean_name) <= 13 else 36
-    kicker_font = _load_font(18, bold=True)
-    name_font = _load_font(name_size, bold=True)
-    stat_num_font = _load_font(30, bold=True)
-    stat_lbl_font = _load_font(15, bold=True)
-    list_font = _load_font(18, bold=True)
-    star_font = _load_font(18, bold=False)
-    badge_font = _load_font(15, bold=True)
-    handle_font = _load_font(17, bold=False)
-
-    gold = (212, 175, 110, 255)
-    gold_light = (248, 229, 185, 255)
-    gold_dim = (212, 175, 110, 108)
-    ivory = (250, 246, 238, 255)
-    muted = (205, 198, 186, 225)
-
-    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY)
-    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(aura)
-    halo_r = DP_SIZE // 2 + 48
-    ad.ellipse((DP_CX - halo_r, DP_CY - halo_r, DP_CX + halo_r, DP_CY + halo_r), fill=(212, 175, 110, 68))
-    aura = aura.filter(ImageFilter.GaussianBlur(28))
-
-    handle_text = f"@{username.lstrip('@')}" if username else f"ID {user_id}"
-    frames: list[Image.Image] = []
-
-    for i in range(FRAMES):
-        t = i / FRAMES
-        angle = 360.0 * t
-        rad = math.radians(angle)
-
-        base = backdrop_rgb.convert("RGBA")
-        base = Image.alpha_composite(base, aura)
-
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        _draw_lux_frame(draw, W, H)
-
-        # Diagonal soft light sweep
-        sweep_x = int(-260 + (W + 520) * ((t * 1.1) % 1.0))
-        draw.polygon(
-            [(sweep_x, 0), (sweep_x + 125, 0), (sweep_x - 140, H), (sweep_x - 265, H)],
-            fill=(248, 229, 185, 15),
-        )
-
-        # Drifting champagne gold bokeh sparkles
-        for k in range(24):
-            px = int((k * 71 + i * 5) % (W - 70) + 35)
-            py = int(((k * 43) - i * 11) % (H - 70) + 35)
-            rr = 2 if k % 3 == 0 else 1
-            alpha = int(75 + 140 * abs(math.sin(rad + k * 0.85)))
-            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, alpha))
-
-        # Orbiting metallic rings around user DP
-        outer_r = DP_SIZE // 2 + 34
-        draw.ellipse((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), outline=(212, 175, 110, 56), width=2)
-        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle, end=angle + 118, fill=gold_light, width=6)
-        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle + 180, end=angle + 298, fill=gold, width=6)
-
-        mid_r = DP_SIZE // 2 + 19
-        draw.arc((DP_CX - mid_r, DP_CY - mid_r, DP_CX + mid_r, DP_CY + mid_r), start=-angle * 2, end=-angle * 2 + 215, fill=gold_dim, width=3)
-
-        for offset in (0.0, math.pi):
-            ox = DP_CX + math.cos(rad + offset) * outer_r
-            oy = DP_CY + math.sin(rad + offset) * outer_r
-            draw.ellipse((ox - 9, oy - 9, ox + 9, oy + 9), fill=(248, 229, 185, 76))
-            draw.ellipse((ox - 5, oy - 5, ox + 5, oy + 5), fill=gold_light)
-
-        disc_r = DP_SIZE // 2 + 6
-        draw.ellipse((DP_CX - disc_r, DP_CY - disc_r, DP_CX + disc_r, DP_CY + disc_r), fill=(15, 16, 22, 255), outline=gold, width=5)
-
-        frame = Image.alpha_composite(base, overlay)
-
-        # Smoothly rotate circular user DP (zero green square!)
-        dp_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        rotated_dp = base_dp.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False)
-        dp_layer.paste(rotated_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2))
-        frame = Image.alpha_composite(frame, dp_layer)
-
-        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        td = ImageDraw.Draw(top)
-        bezel_r = DP_SIZE // 2 + 2
-        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
-
-        # Vertical divider
-        td.line((396, 84, 396, H - 96), fill=(212, 175, 110, 86), width=2)
-
-        rx = 428
-        td.text((rx, 66), f"{BRAND_NAME.upper()}  ·  CINEMA WATCHLIST", font=kicker_font, fill=gold)
-        td.line((rx, 98, W - 52, 98), fill=gold_dim, width=2)
-
-        td.text((rx, 114), clean_name, font=name_font, fill=ivory)
-        td.text((rx, 168), handle_text, font=handle_font, fill=muted)
-
-        # Stats pills: Total Films Rated + Avg / 4
-        py = 206
-        ph = 70
-        p1_w = 230
-        p2_w = 220
-        td.rounded_rectangle((rx, py, rx + p1_w, py + ph), radius=12, fill=(20, 22, 30, 238), outline=(212, 175, 110, 170), width=2)
-        td.text((rx + 18, py + 11), str(count), font=stat_num_font, fill=gold_light)
-        td.text((rx + 18, py + 45), "FILMS RATED", font=stat_lbl_font, fill=gold)
-
-        p2_x = rx + p1_w + 16
-        td.rounded_rectangle((p2_x, py, p2_x + p2_w, py + ph), radius=12, fill=(20, 22, 30, 238), outline=(212, 175, 110, 125), width=2)
-        td.text((p2_x + 18, py + 11), f"{avg_stars} / 4", font=stat_num_font, fill=ivory)
-        td.text((p2_x + 18, py + 45), "AVERAGE STARS", font=stat_lbl_font, fill=gold)
-
-        # Top 4 recent starred movies rendered directly on the card
-        list_y = 298
-        td.text((rx, list_y), "RECENT WATCHED", font=stat_lbl_font, fill=gold)
-        list_y += 28
-        if not items:
-            td.text((rx, list_y + 8), "Rate any film with /letterboxd", font=list_font, fill=muted)
+        sig = f"{movie.get('title', '')}|{movie.get('year', '')}".lower().encode("utf-8", "ignore")
+        movie_key = "m_" + hashlib.md5(sig).hexdigest()[:10]
+
+    lb_url = str(movie.get("lb_url") or "").strip()
+    if not lb_url:
+        if raw_id.startswith("tt"):
+            lb_url = f"https://letterboxd.com/imdb/{raw_id}/"
         else:
-            for m in items[:4]:
-                st = max(1, min(4, int(m.get("stars") or 1)))
-                mtitle = str(m.get("title") or "Movie")[:24]
-                yr = str(m.get("year") or "")
-                label = f"{mtitle} ({yr})" if yr and yr != "N/A" else mtitle
-                star_str = "★" * st + "☆" * (4 - st)
-                td.text((rx, list_y), star_str, font=star_font, fill=gold_light)
-                td.text((rx + 96, list_y), label, font=list_font, fill=ivory)
-                list_y += 30
+            from urllib.parse import quote
+            lb_url = f"https://letterboxd.com/search/{quote(str(movie.get('title') or ''))}/"
 
-        frame = Image.alpha_composite(frame, top)
-        frame = _draw_identity_watermark(frame, brand_badge, W - 52, H - 56, badge_font)
-        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
-
-    buf = io.BytesIO()
-    frames[0].save(
-        buf,
-        format="GIF",
-        save_all=True,
-        append_images=frames[1:],
-        duration=75,
-        loop=0,
-        optimize=True,
-    )
-    return buf.getvalue()
-
-
-def build_welcome_gif() -> bytes:
-    """Ultra-luxury HD 960x540 animated Welcome/Broadcast banner with Versora's official Identity DP (cached)."""
-    global _WELCOME_GIF_CACHE
-    if _WELCOME_GIF_CACHE is not None:
-        return _WELCOME_GIF_CACHE
-
-    W, H = 960, 540
-    FRAMES = 28
-    DP_SIZE = 116
-    DP_CX, DP_CY = W // 2, 132
-
-    brand_dp = _load_brand_dp(DP_SIZE)
-    kicker_font = _load_font(17, bold=True)
-    title_text = (BRAND_NAME.strip() or "VERSORA").upper()
-    title_size = 76 if len(title_text) <= 8 else (64 if len(title_text) <= 11 else 52)
-    title_font = _load_font(title_size, bold=True)
-    sub_font = _load_font(20, bold=False)
-    sig_font = _load_font(15, bold=True)
-
-    gold = (212, 175, 110, 255)
-    gold_light = (248, 229, 185, 255)
-    ivory = (246, 240, 228, 232)
-
-    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY + 60)
-    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(aura)
-    ad.ellipse((DP_CX - 110, DP_CY - 110, DP_CX + 110, DP_CY + 110), fill=(212, 175, 110, 78))
-    aura = aura.filter(ImageFilter.GaussianBlur(28))
-
-    sub_text = (BRAND_SUBTITLE.strip() or "All-in-One Group Management Suite")[:56]
-    sig = f"OFFICIAL  ·  @{(BOT_USERNAME or 'multivoxbot').lstrip('@')}   |   MOVIES  ·  LETTERBOXD  ·  WATCHLIST"
-    frames: list[Image.Image] = []
-
-    for i in range(FRAMES):
-        t = i / FRAMES
-        angle = 360.0 * t
-        rad = math.radians(angle)
-
-        base = backdrop_rgb.convert("RGBA")
-        base = Image.alpha_composite(base, aura)
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        _draw_lux_frame(draw, W, H)
-
-        # Diagonal soft champagne light sweep
-        sweep_x = int(-260 + (W + 520) * ((t * 1.1) % 1.0))
-        draw.polygon(
-            [(sweep_x, 0), (sweep_x + 125, 0), (sweep_x - 140, H), (sweep_x - 265, H)],
-            fill=(248, 229, 185, 15),
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO movie_cache (
+                movie_key, title, year, genre, plot, poster, imdb_id, lb_url, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                movie_key,
+                str(movie.get("title") or "Movie"),
+                str(movie.get("year") or "N/A"),
+                str(movie.get("genre") or "Film"),
+                str(movie.get("plot") or ""),
+                str(movie.get("poster") or ""),
+                raw_id,
+                lb_url,
+                int(time.time()),
+            ),
         )
-
-        # Orbiting metallic rings around Versora Identity DP
-        orbit_r = DP_SIZE // 2 + 16
-        draw.ellipse((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), outline=(212, 175, 110, 62), width=2)
-        draw.arc((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), start=angle, end=angle + 118, fill=gold_light, width=5)
-        draw.arc((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), start=angle + 180, end=angle + 298, fill=gold, width=5)
-        for offset in (0.0, math.pi):
-            ox = DP_CX + math.cos(rad + offset) * orbit_r
-            oy = DP_CY + math.sin(rad + offset) * orbit_r
-            draw.ellipse((ox - 5, oy - 5, ox + 5, oy + 5), fill=gold_light)
-
-        half_w = int(260 + 34 * math.sin(rad))
-        draw.line((W // 2 - half_w, 260, W // 2 + half_w, 260), fill=gold, width=2)
-        draw.line((W // 2 - half_w, 392, W // 2 + half_w, 392), fill=gold, width=2)
-
-        for k in range(26):
-            px = int((k * 67 + i * 5) % (W - 70) + 35)
-            py = int(((k * 53) - i * 12) % (H - 70) + 35)
-            rr = 2 if k % 3 == 0 else 1
-            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, 155))
-
-        frame = Image.alpha_composite(base, overlay)
-        frame.paste(brand_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2), brand_dp)
-
-        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        td = ImageDraw.Draw(top)
-        bezel_r = DP_SIZE // 2 + 2
-        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
-
-        for txt, font, y, color in (
-            ("PRIVATE CINEMA & MANAGEMENT", kicker_font, 222, gold),
-            (title_text, title_font, 276, gold_light),
-            (sub_text, sub_font, 408, ivory),
-            (sig, sig_font, 462, (218, 208, 190, 210)),
-        ):
-            bb = td.textbbox((0, 0), txt, font=font)
-            tw = bb[2] - bb[0]
-            td.text(((W - tw) / 2, y), txt, font=font, fill=color)
-
-        frame = Image.alpha_composite(frame, top)
-        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
-
-    buf = io.BytesIO()
-    frames[0].save(
-        buf,
-        format="GIF",
-        save_all=True,
-        append_images=frames[1:],
-        duration=80,
-        loop=0,
-        optimize=True,
-    )
-    _WELCOME_GIF_CACHE = buf.getvalue()
-    return _WELCOME_GIF_CACHE
+        await db.commit()
+    return movie_key
 
 
-def build_nextwatch_gif(
-    full_name: str,
-    user_id: int,
-    dp_bytes: bytes | None = None,
-    username: str | None = None,
-    movies: list[dict] | None = None,
-) -> bytes:
-    """Ultra-luxury HD 960x540 animated /nextwatch GIF with rotating user DP, queued count & Versora Identity DP + Name."""
-    W, H = 960, 540
-    DP_SIZE = 232
-    DP_CX, DP_CY = 228, 266
-    FRAMES = 28
+async def get_cached_movie(movie_key: str) -> dict | None:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM movie_cache WHERE movie_key = ?", (movie_key,))
+        row = await cur.fetchone()
+        if row:
+            return dict(row)
+        # Fallback: maybe already saved in watchlists table
+        cur2 = await db.execute("SELECT * FROM watchlists WHERE movie_key = ? LIMIT 1", (movie_key,))
+        row2 = await cur2.fetchone()
+        return dict(row2) if row2 else None
 
-    if dp_bytes:
+
+async def get_user_movie_rating(user_id: int, movie_key: str) -> int:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute(
+            "SELECT stars FROM watchlists WHERE user_id = ? AND movie_key = ?",
+            (int(user_id), str(movie_key)),
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+
+async def save_watchlist_entry(user_id: int, movie: dict, stars: int) -> int:
+    """Save or update a movie in the user's Watched / Watchlist (SQLite + MongoDB)."""
+    stars_clamped = max(1, min(4, int(stars)))
+    movie_key = str(movie.get("movie_key") or "").strip()
+    if not movie_key:
+        movie_key = await cache_movie(movie)
+    now = int(time.time())
+    payload = {
+        "user_id": int(user_id),
+        "movie_key": movie_key,
+        "title": str(movie.get("title") or "Movie"),
+        "year": str(movie.get("year") or "N/A"),
+        "genre": str(movie.get("genre") or "Film"),
+        "plot": str(movie.get("plot") or ""),
+        "poster": str(movie.get("poster") or ""),
+        "imdb_id": str(movie.get("imdb_id") or ""),
+        "lb_url": str(movie.get("lb_url") or ""),
+        "stars": stars_clamped,
+        "rated_at": now,
+    }
+
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO watchlists (
+                user_id, movie_key, title, year, genre, plot, poster,
+                imdb_id, lb_url, stars, rated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload["user_id"],
+                payload["movie_key"],
+                payload["title"],
+                payload["year"],
+                payload["genre"],
+                payload["plot"],
+                payload["poster"],
+                payload["imdb_id"],
+                payload["lb_url"],
+                payload["stars"],
+                payload["rated_at"],
+            ),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT COUNT(*) FROM watchlists WHERE user_id = ?", (int(user_id),))
+        row = await cur.fetchone()
+        total = int(row[0]) if row else 1
+
+    if _watchlists_col is not None:
         try:
-            raw_img = Image.open(io.BytesIO(dp_bytes))
-            base_dp = _circle_crop(raw_img, DP_SIZE)
-        except Exception:
-            base_dp = _make_monogram_avatar(full_name, DP_SIZE)
-    else:
-        base_dp = _make_monogram_avatar(full_name, DP_SIZE)
+            await _watchlists_col.update_one(
+                {"user_id": payload["user_id"], "movie_key": payload["movie_key"]},
+                {"$set": payload},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("Sync watchlist to Mongo skipped: %s", exc)
 
-    brand_badge = _load_brand_dp(38)
-    items = list(movies or [])
-    count = len(items)
+    return total
 
-    clean_name = (full_name.strip() or "Cinephile")[:20]
-    name_size = 46 if len(clean_name) <= 13 else 36
-    kicker_font = _load_font(18, bold=True)
-    name_font = _load_font(name_size, bold=True)
-    stat_num_font = _load_font(32, bold=True)
-    stat_lbl_font = _load_font(14, bold=True)
-    list_font = _load_font(18, bold=True)
-    idx_font = _load_font(17, bold=True)
-    badge_font = _load_font(15, bold=True)
-    handle_font = _load_font(17, bold=False)
 
-    gold = (212, 175, 110, 255)
-    gold_light = (248, 229, 185, 255)
-    gold_dim = (212, 175, 110, 108)
-    ivory = (250, 246, 238, 255)
-    muted = (205, 198, 186, 225)
-
-    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY)
-    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(aura)
-    halo_r = DP_SIZE // 2 + 52
-    ad.ellipse((DP_CX - halo_r, DP_CY - halo_r, DP_CX + halo_r, DP_CY + halo_r), fill=(212, 175, 110, 74))
-    aura = aura.filter(ImageFilter.GaussianBlur(30))
-
-    handle_text = f"@{username.lstrip('@')}" if username else f"ID {user_id}"
-    frames: list[Image.Image] = []
-
-    for i in range(FRAMES):
-        t = i / FRAMES
-        angle = 360.0 * t
-        rad = math.radians(angle)
-
-        base = backdrop_rgb.convert("RGBA")
-        base = Image.alpha_composite(base, aura)
-
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        _draw_lux_frame(draw, W, H)
-
-        # Diagonal soft light sweep across the card
-        sweep_x = int(-260 + (W + 520) * ((t * 1.1) % 1.0))
-        draw.polygon(
-            [(sweep_x, 0), (sweep_x + 130, 0), (sweep_x - 140, H), (sweep_x - 270, H)],
-            fill=(248, 229, 185, 16),
+async def get_user_watchlist(user_id: int) -> list[dict]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM watchlists WHERE user_id = ? ORDER BY rated_at DESC",
+            (int(user_id),),
         )
-
-        # Champagne gold bokeh sparkles
-        for k in range(26):
-            px = int((k * 71 + i * 5) % (W - 70) + 35)
-            py = int(((k * 43) - i * 11) % (H - 70) + 35)
-            rr = 2 if k % 3 == 0 else 1
-            alpha = int(78 + 145 * abs(math.sin(rad + k * 0.85)))
-            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, alpha))
-
-        # Orbiting metallic gold arcs around rotating user DP
-        outer_r = DP_SIZE // 2 + 34
-        draw.ellipse((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), outline=(212, 175, 110, 60), width=2)
-        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle, end=angle + 118, fill=gold_light, width=6)
-        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle + 180, end=angle + 298, fill=gold, width=6)
-
-        mid_r = DP_SIZE // 2 + 19
-        draw.arc((DP_CX - mid_r, DP_CY - mid_r, DP_CX + mid_r, DP_CY + mid_r), start=-angle * 2, end=-angle * 2 + 215, fill=gold_dim, width=3)
-
-        for offset in (0.0, math.pi):
-            ox = DP_CX + math.cos(rad + offset) * outer_r
-            oy = DP_CY + math.sin(rad + offset) * outer_r
-            draw.ellipse((ox - 10, oy - 10, ox + 10, oy + 10), fill=(248, 229, 185, 82))
-            draw.ellipse((ox - 5, oy - 5, ox + 5, oy + 5), fill=gold_light)
-
-        disc_r = DP_SIZE // 2 + 6
-        draw.ellipse((DP_CX - disc_r, DP_CY - disc_r, DP_CX + disc_r, DP_CY + disc_r), fill=(15, 16, 22, 255), outline=gold, width=5)
-
-        frame = Image.alpha_composite(base, overlay)
-
-        # Smoothly rotate circular user DP (zero green square!)
-        dp_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        rotated_dp = base_dp.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False)
-        dp_layer.paste(rotated_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2))
-        frame = Image.alpha_composite(frame, dp_layer)
-
-        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        td = ImageDraw.Draw(top)
-        bezel_r = DP_SIZE // 2 + 2
-        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
-
-        # Vertical luxury divider
-        td.line((396, 82, 396, H - 96), fill=(212, 175, 110, 88), width=2)
-
-        rx = 428
-        td.text((rx, 64), f"{BRAND_NAME.upper()}  ·  NEXT WATCH QUEUE", font=kicker_font, fill=gold)
-        td.line((rx, 96, W - 52, 96), fill=gold_dim, width=2)
-
-        td.text((rx, 112), clean_name, font=name_font, fill=ivory)
-        td.text((rx, 168), handle_text, font=handle_font, fill=muted)
-
-        # Prominent stat pill: Films To Watch count
-        py = 204
-        ph = 72
-        p1_w = 248
-        p2_w = 202
-        td.rounded_rectangle((rx, py, rx + p1_w, py + ph), radius=12, fill=(20, 22, 30, 240), outline=(212, 175, 110, 175), width=2)
-        td.text((rx + 18, py + 9), str(count), font=stat_num_font, fill=gold_light)
-        td.text((rx + 18, py + 47), "TO WATCH NEXT", font=stat_lbl_font, fill=gold)
-
-        p2_x = rx + p1_w + 16
-        td.rounded_rectangle((p2_x, py, p2_x + p2_w, py + ph), radius=12, fill=(20, 22, 30, 240), outline=(212, 175, 110, 125), width=2)
-        td.text((p2_x + 18, py + 15), "QUEUED", font=_load_font(22, bold=True), fill=ivory)
-        td.text((p2_x + 18, py + 47), "WATCH LATER LIST", font=stat_lbl_font, fill=gold)
-
-        # Up to 4 latest queued films rendered cleanly right on the card
-        list_y = 298
-        td.text((rx, list_y), "UP NEXT ON YOUR LIST", font=stat_lbl_font, fill=gold)
-        list_y += 28
-        if not items:
-            td.text((rx, list_y + 8), "Tap Watch Later on any movie", font=list_font, fill=muted)
-        else:
-            for idx_n, m in enumerate(items[:4], start=1):
-                mtitle = str(m.get("title") or "Movie")[:27]
-                yr = str(m.get("year") or "")
-                label = f"{mtitle} ({yr})" if yr and yr != "N/A" else mtitle
-                td.text((rx, list_y), f"0{idx_n}", font=idx_font, fill=gold_light)
-                td.text((rx + 36, list_y), label, font=list_font, fill=ivory)
-                list_y += 30
-
-        frame = Image.alpha_composite(frame, top)
-        # Official Versora Identity DP + Bot Name + @multivoxbot pill
-        frame = _draw_identity_watermark(frame, brand_badge, W - 52, H - 56, badge_font)
-        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
-
-    buf = io.BytesIO()
-    frames[0].save(
-        buf,
-        format="GIF",
-        save_all=True,
-        append_images=frames[1:],
-        duration=75,
-        loop=0,
-        optimize=True,
-    )
-    return buf.getvalue()
-
-
-def build_profile_card_gif(
-    full_name: str,
-    user_id: int,
-    dp_bytes: bytes | None = None,
-    username: str | None = None,
-    stats: dict | None = None,
-) -> bytes:
-    """Ultra-luxury HD 960x540 animated Cinema Passport card with rotating user DP, rank & Versora Identity DP."""
-    W, H = 960, 540
-    DP_SIZE = 228
-    DP_CX, DP_CY = 226, 266
-    FRAMES = 28
-
-    if dp_bytes:
+        rows = [dict(r) for r in await cur.fetchall()]
+    if rows:
+        return rows
+    # If SQLite was wiped on redeploy, pull live from MongoDB
+    if _watchlists_col is not None:
         try:
-            raw_img = Image.open(io.BytesIO(dp_bytes))
-            base_dp = _circle_crop(raw_img, DP_SIZE)
-        except Exception:
-            base_dp = _make_monogram_avatar(full_name, DP_SIZE)
-    else:
-        base_dp = _make_monogram_avatar(full_name, DP_SIZE)
+            docs = []
+            async for doc in _watchlists_col.find({"user_id": int(user_id)}).sort("rated_at", -1):
+                doc.pop("_id", None)
+                docs.append(doc)
+            if docs:
+                return docs
+        except Exception as exc:
+            logger.debug("Fetch watchlist from Mongo skipped: %s", exc)
+    return []
 
-    brand_badge = _load_brand_dp(38)
-    st = stats or {}
-    watched = int(st.get("watched") or 0)
-    queued = int(st.get("queued") or 0)
-    avg_stars = float(st.get("avg_stars") or 0.0)
-    rank_label = str(st.get("rank") or "New Member").upper()
-    fav_title = str(st.get("fav_title") or "").strip()
-    fav_year = str(st.get("fav_year") or "").strip()
-    fav_stars = int(st.get("fav_stars") or 0)
 
-    clean_name = (full_name.strip() or "Cinephile")[:20]
-    name_size = 46 if len(clean_name) <= 13 else 36
-    kicker_font = _load_font(17, bold=True)
-    name_font = _load_font(name_size, bold=True)
-    rank_font = _load_font(16, bold=True)
-    stat_num_font = _load_font(30, bold=True)
-    stat_lbl_font = _load_font(13, bold=True)
-    fav_font = _load_font(19, bold=True)
-    handle_font = _load_font(16, bold=False)
-    badge_font = _load_font(15, bold=True)
+async def _restore_nextwatch_from_mongo() -> None:
+    """Restore users' Watch Later (/nextwatch) queues from MongoDB on startup."""
+    if _nextwatch_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _nextwatch_col.find({}):
+            uid = doc.get("user_id")
+            mkey = doc.get("movie_key")
+            title = doc.get("title")
+            if not uid or not mkey or not title:
+                continue
+            rows.append(
+                (
+                    int(uid),
+                    str(mkey),
+                    str(title),
+                    str(doc.get("year") or "N/A"),
+                    str(doc.get("genre") or "Film"),
+                    str(doc.get("plot") or ""),
+                    str(doc.get("poster") or ""),
+                    str(doc.get("imdb_id") or ""),
+                    str(doc.get("lb_url") or ""),
+                    int(doc.get("added_at") or int(time.time())),
+                )
+            )
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    """
+                    INSERT OR REPLACE INTO nextwatch (
+                        user_id, movie_key, title, year, genre, plot, poster,
+                        imdb_id, lb_url, added_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Restore nextwatch from Mongo skipped: %s", exc)
 
-    gold = (212, 175, 110, 255)
-    gold_light = (248, 229, 185, 255)
-    gold_dim = (212, 175, 110, 110)
-    ivory = (250, 246, 238, 255)
-    muted = (205, 198, 186, 225)
 
-    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY)
-    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(aura)
-    halo_r = DP_SIZE // 2 + 54
-    ad.ellipse((DP_CX - halo_r, DP_CY - halo_r, DP_CX + halo_r, DP_CY + halo_r), fill=(212, 175, 110, 78))
-    aura = aura.filter(ImageFilter.GaussianBlur(30))
-
-    handle_text = f"@{username.lstrip('@')}  ·  ID {user_id}" if username else f"ID {user_id}"
-    frames: list[Image.Image] = []
-
-    for i in range(FRAMES):
-        t = i / FRAMES
-        angle = 360.0 * t
-        rad = math.radians(angle)
-
-        base = backdrop_rgb.convert("RGBA")
-        base = Image.alpha_composite(base, aura)
-
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        _draw_lux_frame(draw, W, H)
-
-        sweep_x = int(-260 + (W + 520) * ((t * 1.1) % 1.0))
-        draw.polygon(
-            [(sweep_x, 0), (sweep_x + 130, 0), (sweep_x - 140, H), (sweep_x - 270, H)],
-            fill=(248, 229, 185, 16),
+async def is_in_nextwatch(user_id: int, movie_key: str) -> bool:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute(
+            "SELECT 1 FROM nextwatch WHERE user_id = ? AND movie_key = ?",
+            (int(user_id), str(movie_key)),
         )
+        return (await cur.fetchone()) is not None
 
-        for k in range(28):
-            px = int((k * 71 + i * 5) % (W - 70) + 35)
-            py = int(((k * 43) - i * 11) % (H - 70) + 35)
-            rr = 2 if k % 3 == 0 else 1
-            alpha = int(78 + 145 * abs(math.sin(rad + k * 0.85)))
-            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, alpha))
 
-        outer_r = DP_SIZE // 2 + 34
-        draw.ellipse((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), outline=(212, 175, 110, 62), width=2)
-        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle, end=angle + 120, fill=gold_light, width=6)
-        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle + 180, end=angle + 300, fill=gold, width=6)
+async def toggle_nextwatch_entry(user_id: int, movie: dict) -> tuple[bool, int]:
+    """Toggle a movie inside the user's Watch Later (/nextwatch) list. Returns (is_saved_now, total_count)."""
+    movie_key = str(movie.get("movie_key") or "").strip()
+    if not movie_key:
+        movie_key = await cache_movie(movie)
 
-        mid_r = DP_SIZE // 2 + 19
-        draw.arc((DP_CX - mid_r, DP_CY - mid_r, DP_CX + mid_r, DP_CY + mid_r), start=-angle * 2, end=-angle * 2 + 215, fill=gold_dim, width=3)
-
-        for offset in (0.0, math.pi):
-            ox = DP_CX + math.cos(rad + offset) * outer_r
-            oy = DP_CY + math.sin(rad + offset) * outer_r
-            draw.ellipse((ox - 10, oy - 10, ox + 10, oy + 10), fill=(248, 229, 185, 82))
-            draw.ellipse((ox - 5, oy - 5, ox + 5, oy + 5), fill=gold_light)
-
-        disc_r = DP_SIZE // 2 + 6
-        draw.ellipse((DP_CX - disc_r, DP_CY - disc_r, DP_CX + disc_r, DP_CY + disc_r), fill=(15, 16, 22, 255), outline=gold, width=5)
-
-        frame = Image.alpha_composite(base, overlay)
-
-        dp_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        rotated_dp = base_dp.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False)
-        dp_layer.paste(rotated_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2))
-        frame = Image.alpha_composite(frame, dp_layer)
-
-        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        td = ImageDraw.Draw(top)
-        bezel_r = DP_SIZE // 2 + 2
-        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
-        td.line((392, 78, 392, H - 96), fill=(212, 175, 110, 88), width=2)
-
-        rx = 424
-        td.text((rx, 62), f"{BRAND_NAME.upper()}  ·  CINEMA PASSPORT", font=kicker_font, fill=gold)
-        td.line((rx, 92, W - 52, 92), fill=gold_dim, width=2)
-
-        td.text((rx, 108), clean_name, font=name_font, fill=ivory)
-        td.text((rx, 162), handle_text, font=handle_font, fill=muted)
-
-        # Gold Rank badge pill
-        rbb = td.textbbox((0, 0), rank_label, font=rank_font)
-        rw_px = (rbb[2] - rbb[0]) + 34
-        td.rounded_rectangle((rx, 194, rx + rw_px, 228), radius=17, fill=(212, 175, 110, 42), outline=gold_light, width=2)
-        td.text((rx + 17, 201), rank_label, font=rank_font, fill=gold_light)
-
-        # 3 live stat pills
-        py = 248
-        ph = 76
-        gap = 12
-        pw = 152
-        for idx_p, (val, lbl) in enumerate((
-            (str(watched), "WATCHED"),
-            (str(queued), "NEXT WATCH"),
-            (f"{avg_stars:.1f} / 4", "AVG RATING"),
-        )):
-            px1 = rx + idx_p * (pw + gap)
-            td.rounded_rectangle((px1, py, px1 + pw, py + ph), radius=12, fill=(20, 22, 30, 240), outline=(212, 175, 110, 160), width=2)
-            td.text((px1 + 16, py + 11), val, font=stat_num_font, fill=gold_light)
-            td.text((px1 + 16, py + 50), lbl, font=stat_lbl_font, fill=gold)
-
-        # Top Favorite Film strip
-        td.rounded_rectangle((rx, 344, W - 52, 418), radius=12, fill=(18, 20, 28, 232), outline=(212, 175, 110, 110), width=2)
-        td.text((rx + 18, 356), "TOP FAVORITE FILM", font=stat_lbl_font, fill=gold)
-        if fav_title:
-            yr_txt = f" ({fav_year})" if fav_year and fav_year != "N/A" else ""
-            star_txt = "  " + ("★" * max(1, min(4, fav_stars))) if fav_stars else ""
-            td.text((rx + 18, 380), f"{fav_title[:26]}{yr_txt}{star_txt}", font=fav_font, fill=ivory)
+    already = await is_in_nextwatch(user_id, movie_key)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        if already:
+            await db.execute(
+                "DELETE FROM nextwatch WHERE user_id = ? AND movie_key = ?",
+                (int(user_id), movie_key),
+            )
+            saved_now = False
         else:
-            td.text((rx + 18, 380), "Rate any film with /imdb or /letterboxd", font=_load_font(17, bold=False), fill=muted)
+            now = int(time.time())
+            payload = {
+                "user_id": int(user_id),
+                "movie_key": movie_key,
+                "title": str(movie.get("title") or "Movie"),
+                "year": str(movie.get("year") or "N/A"),
+                "genre": str(movie.get("genre") or "Film"),
+                "plot": str(movie.get("plot") or ""),
+                "poster": str(movie.get("poster") or ""),
+                "imdb_id": str(movie.get("imdb_id") or ""),
+                "lb_url": str(movie.get("lb_url") or ""),
+                "added_at": now,
+            }
+            await db.execute(
+                """
+                INSERT OR REPLACE INTO nextwatch (
+                    user_id, movie_key, title, year, genre, plot, poster,
+                    imdb_id, lb_url, added_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload["user_id"],
+                    payload["movie_key"],
+                    payload["title"],
+                    payload["year"],
+                    payload["genre"],
+                    payload["plot"],
+                    payload["poster"],
+                    payload["imdb_id"],
+                    payload["lb_url"],
+                    payload["added_at"],
+                ),
+            )
+            saved_now = True
+        await db.commit()
+        cur = await db.execute("SELECT COUNT(*) FROM nextwatch WHERE user_id = ?", (int(user_id),))
+        row = await cur.fetchone()
+        total = int(row[0]) if row else 0
 
-        frame = Image.alpha_composite(frame, top)
-        frame = _draw_identity_watermark(frame, brand_badge, W - 52, H - 56, badge_font)
-        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
+    if _nextwatch_col is not None:
+        try:
+            if saved_now:
+                await _nextwatch_col.update_one(
+                    {"user_id": int(user_id), "movie_key": movie_key},
+                    {"$set": payload},
+                    upsert=True,
+                )
+            else:
+                await _nextwatch_col.delete_one({"user_id": int(user_id), "movie_key": movie_key})
+        except Exception as exc:
+            logger.debug("Sync nextwatch to Mongo skipped: %s", exc)
 
-    buf = io.BytesIO()
-    frames[0].save(
-        buf,
-        format="GIF",
-        save_all=True,
-        append_images=frames[1:],
-        duration=75,
-        loop=0,
-        optimize=True,
-    )
-    return buf.getvalue()
+    return saved_now, total
+
+
+async def get_user_nextwatch(user_id: int) -> list[dict]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM nextwatch WHERE user_id = ? ORDER BY added_at DESC",
+            (int(user_id),),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+    if rows:
+        return rows
+    if _nextwatch_col is not None:
+        try:
+            docs = []
+            async for doc in _nextwatch_col.find({"user_id": int(user_id)}).sort("added_at", -1):
+                doc.pop("_id", None)
+                docs.append(doc)
+            if docs:
+                return docs
+        except Exception as exc:
+            logger.debug("Fetch nextwatch from Mongo skipped: %s", exc)
+    return []
+
+
+def get_cinema_rank(watched_count: int) -> str:
+    n = int(watched_count or 0)
+    if n >= 25:
+        return "Versora Legend"
+    if n >= 12:
+        return "Master Critic"
+    if n >= 6:
+        return "Cinephile"
+    if n >= 3:
+        return "Film Lover"
+    if n >= 1:
+        return "Movie Fan"
+    return "New Member"
+
+
+async def get_user_cinema_stats(user_id: int) -> dict:
+    """Live stats for the personalized /start hub & animated Cinema Passport card."""
+    uid = int(user_id)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur_w = await db.execute(
+            "SELECT COUNT(*), AVG(stars) FROM watchlists WHERE user_id = ?",
+            (uid,),
+        )
+        rw = await cur_w.fetchone()
+        watched = int(rw[0] or 0) if rw else 0
+        avg_stars = round(float(rw[1] or 0.0), 1) if rw and rw[1] is not None else 0.0
+
+        cur_n = await db.execute("SELECT COUNT(*) FROM nextwatch WHERE user_id = ?", (uid,))
+        rn = await cur_n.fetchone()
+        queued = int(rn[0] or 0) if rn else 0
+
+        cur_top = await db.execute(
+            "SELECT title, year, stars FROM watchlists WHERE user_id = ? ORDER BY stars DESC, rated_at DESC LIMIT 1",
+            (uid,),
+        )
+        rt = await cur_top.fetchone()
+        fav_title = str(rt[0]) if rt else ""
+        fav_year = str(rt[1]) if rt and rt[1] else ""
+        fav_stars = int(rt[2]) if rt else 0
+
+    return {
+        "watched": watched,
+        "queued": queued,
+        "avg_stars": avg_stars,
+        "rank": get_cinema_rank(watched),
+        "fav_title": fav_title,
+        "fav_year": fav_year,
+        "fav_stars": fav_stars,
+    }
+
+
+async def get_top_cinephiles(limit: int = 10) -> list[dict]:
+    """Top members ranked by total movies rated in /watchlist."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            """
+            SELECT w.user_id,
+                   COUNT(*) AS watched_count,
+                   ROUND(AVG(w.stars), 1) AS avg_stars,
+                   COALESCE(NULLIF(u.first_name, ''), NULLIF(u.username, ''), 'Member') AS display_name,
+                   COALESCE(u.username, '') AS username
+            FROM watchlists w
+            LEFT JOIN users u ON u.user_id = w.user_id
+            GROUP BY w.user_id
+            ORDER BY watched_count DESC, avg_stars DESC
+            LIMIT ?
+            """,
+            (max(1, min(25, int(limit))),),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+    for r in rows:
+        r["rank"] = get_cinema_rank(int(r.get("watched_count") or 0))
+    return rows
