@@ -769,3 +769,97 @@ async def track_group_message(message: Message) -> None:
         return
     if group.get("clean_enabled"):
         await track_message(message.chat.id, message.message_id, int(group.get("clean_interval") or 60))
+
+
+@router.message(Command("ott", "releases", "newmovies", ignore_case=True))
+async def cmd_latest_ott(message: Message) -> None:
+    """Public live OTT & new movie releases command."""
+    from utils.releases import fetch_live_release_updates, format_latest_ott_list
+    status = await message.answer(f"<i>{fmt('Fetching latest OTT & movie releases...')}</i>")
+    items = await fetch_live_release_updates(limit=10)
+    text, kb = format_latest_ott_list(items)
+    await status.edit_text(text, reply_markup=kb)
+
+
+@router.message(Command("setchannel", ignore_case=True))
+async def cmd_set_channel(message: Message, command: CommandObject) -> None:
+    """Owner-only: connect or clear the automatic OTT/movie updates channel."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    from database.db import set_bot_setting
+    raw = (command.args or "").strip()
+    if not raw:
+        from utils.releases import get_active_updates_channel
+        cur = await get_active_updates_channel()
+        await message.answer(
+            f"<b>📡 {fmt('UPDATES CHANNEL')}</b>\n{DIVIDER}\n"
+            f"Current: <code>{escape(cur or 'Not Set')}</code>\n\n"
+            f"Set: <code>/setchannel @yourchannel</code> or <code>/setchannel -1001234567890</code>\n"
+            f"Disable: <code>/setchannel off</code>"
+        )
+        return
+    if raw.lower() in ("off", "clear", "none", "disable"):
+        await set_bot_setting("updates_channel_id", "")
+        await set_bot_setting("autopost_enabled", "0")
+        await message.answer("Updates channel cleared and auto-post disabled.")
+        return
+    target = int(raw) if re.fullmatch(r"-?\d+", raw) else (raw if raw.startswith("@") else f"@{raw}")
+    try:
+        chat = await message.bot.get_chat(target)
+        me = await message.bot.get_me()
+        member = await message.bot.get_chat_member(chat.id, me.id)
+        if member.status not in ("administrator", "creator"):
+            await message.answer(
+                f"⚠️ Make me <b>Admin</b> (with Post Messages permission) in <b>{escape(chat.title or str(target))}</b> first!"
+            )
+            return
+        save_val = f"@{chat.username}" if getattr(chat, "username", None) else str(chat.id)
+        await set_bot_setting("updates_channel_id", save_val)
+        await set_bot_setting("autopost_enabled", "1")
+        await message.answer(
+            f"✅ <b>{fmt('UPDATES CHANNEL CONNECTED')}</b>\n"
+            f"Channel: <b>{escape(chat.title or save_val)}</b> (<code>{escape(save_val)}</code>)\n"
+            f"Auto-Post: <b>ON</b>\n\n"
+            f"<i>Run /ottcheck to post fresh OTT releases right now!</i>"
+        )
+    except Exception as exc:
+        await message.answer(f"Could not connect channel: <code>{escape(str(exc))}</code>")
+
+
+@router.message(Command("autopost", ignore_case=True))
+async def cmd_autopost(message: Message, command: CommandObject) -> None:
+    """Owner-only: enable or disable automatic OTT/movie channel updates."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    from database.db import set_bot_setting
+    arg = (command.args or "").strip().lower()
+    if arg in ("on", "enable", "1", "true"):
+        await set_bot_setting("autopost_enabled", "1")
+        await message.answer("✅ <b>OTT & Movie Auto-Post: ON</b>")
+    elif arg in ("off", "disable", "0", "false"):
+        await set_bot_setting("autopost_enabled", "0")
+        await message.answer("🛑 <b>OTT & Movie Auto-Post: OFF</b>")
+    else:
+        await message.answer("Usage: <code>/autopost on</code> or <code>/autopost off</code>")
+
+
+@router.message(Command("ottcheck", ignore_case=True))
+async def cmd_ott_check(message: Message) -> None:
+    """Owner-only: immediately fetch & post latest OTT/movie releases to the connected channel."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    from utils.releases import post_new_updates_to_channel
+    status = await message.answer(f"<i>{fmt('Scanning worldwide OTT & new releases...')}</i>")
+    _, msg = await post_new_updates_to_channel(message.bot, force=True, max_posts=3)
+    await status.edit_text(f"<b>📡 {fmt('CHANNEL UPDATE RESULT')}</b>\n{escape(msg)}")
+
+
+@router.message(Command("monthlyreport", ignore_case=True))
+async def cmd_monthly_report(message: Message) -> None:
+    """Owner-only: post this month's movie & OTT roundup to the connected channel."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    from utils.releases import post_monthly_roundup_to_channel
+    status = await message.answer(f"<i>{fmt('Generating monthly movie & OTT roundup...')}</i>")
+    _, msg = await post_monthly_roundup_to_channel(message.bot, force=True)
+    await status.edit_text(f"<b>📅 {fmt('MONTHLY ROUNDUP')}</b>\n{escape(msg)}")
