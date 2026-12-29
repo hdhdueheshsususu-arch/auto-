@@ -77,7 +77,13 @@ async def init_mongo() -> bool:
         return False
 
     try:
-        client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        client_kwargs: dict[str, Any] = {"serverSelectionTimeoutMS": 10000}
+        try:
+            import certifi
+            client_kwargs["tlsCAFile"] = certifi.where()
+        except ImportError:
+            pass
+        client = AsyncIOMotorClient(MONGO_URI, **client_kwargs)
         await client.admin.command("ping")
 
         db = None
@@ -90,18 +96,25 @@ async def init_mongo() -> bool:
                 db = None
 
         if db is None:
-            # Scan non-system databases to locate your existing users collection automatically
+            # Scan ALL non-system databases to pick the populated users collection automatically
+            best_db = None
+            best_count = -1
             all_dbs = await client.list_database_names()
             for name in all_dbs:
                 if name in ("admin", "local", "config"):
                     continue
                 candidate_db = client[name]
                 cols = await candidate_db.list_collection_names()
-                if MONGO_USERS_COLLECTION in cols or any(c in cols for c in _FALLBACK_COLLECTIONS):
-                    db = candidate_db
-                    break
-            if db is None:
-                db = client["versora"]
+                for c in cols:
+                    if c == MONGO_USERS_COLLECTION or c in _FALLBACK_COLLECTIONS:
+                        try:
+                            cnt = await candidate_db[c].estimated_document_count()
+                        except Exception:
+                            cnt = 0
+                        if cnt > best_count:
+                            best_count = cnt
+                            best_db = candidate_db
+            db = best_db if best_db is not None else client["versora"]
 
         col = await _pick_users_collection(db)
         _client = client
@@ -112,6 +125,10 @@ async def init_mongo() -> bool:
         except Exception:
             est_count = 0
         logger.info("MongoDB connected: db=%s collection=%s (%d members)", db.name, col.name, est_count)
+        if est_count == 0:
+            summary = await list_mongo_collections()
+            if summary:
+                logger.info("MongoDB collections found: %s", ", ".join(summary))
         return True
     except Exception as exc:
         logger.warning("MongoDB connection failed (falling back to SQLite): %s", exc)
@@ -119,6 +136,48 @@ async def init_mongo() -> bool:
         _db = None
         _users_col = None
         return False
+
+
+async def list_mongo_collections() -> list[str]:
+    if _client is None:
+        return []
+    out: list[str] = []
+    try:
+        all_dbs = await _client.list_database_names()
+        for name in all_dbs:
+            if name in ("admin", "local", "config"):
+                continue
+            cdb = _client[name]
+            for cname in await cdb.list_collection_names():
+                try:
+                    cnt = await cdb[cname].estimated_document_count()
+                except Exception:
+                    cnt = 0
+                out.append(f"{name}.{cname} ({cnt})")
+    except Exception as exc:
+        logger.debug("list_mongo_collections error: %s", exc)
+    return out
+
+
+async def import_user_ids_bulk(user_ids: list[int]) -> int:
+    """Save a batch of old Telegram user IDs permanently into SQLite AND MongoDB."""
+    clean_ids = sorted({int(uid) for uid in user_ids if int(uid) > 0})
+    if not clean_ids:
+        return 0
+    now = int(time.time())
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.executemany(
+            """
+            INSERT OR IGNORE INTO users (user_id, first_name, username, joined_at)
+            VALUES (?, '', '', ?)
+            """,
+            [(uid, now) for uid in clean_ids],
+        )
+        await db.commit()
+    if _users_col is not None:
+        for uid in clean_ids:
+            await upsert_mongo_user(uid, "", "")
+    return len(clean_ids)
 
 
 def is_mongo_connected() -> bool:
@@ -166,19 +225,45 @@ async def upsert_mongo_user(user_id: int, first_name: str, username: str | None)
         logger.debug("Mongo upsert skipped for %s: %s", user_id, exc)
 
 
-async def get_mongo_user_ids() -> set[int]:
-    if _users_col is None:
-        return set()
+_USER_COL_KEYWORDS = ("user", "member", "sub", "client", "col")
+
+
+async def _read_ids_from_col(col, projection: dict) -> set[int]:
     ids: set[int] = set()
-    projection = {field: 1 for field in _ID_FIELDS}
     try:
-        cursor = _users_col.find({}, projection)
+        cursor = col.find({}, projection)
         async for doc in cursor:
             uid = _extract_user_id(doc)
             if uid:
                 ids.add(uid)
     except Exception as exc:
-        logger.warning("Mongo read users failed: %s", exc)
+        logger.debug("Mongo read skip on %s: %s", getattr(col, "name", "?"), exc)
+    return ids
+
+
+async def get_mongo_user_ids() -> set[int]:
+    """Merge unique user IDs from the active users collection AND any old user/member collections in the cluster."""
+    if _users_col is None:
+        return set()
+    projection = {field: 1 for field in _ID_FIELDS}
+    ids = await _read_ids_from_col(_users_col, projection)
+
+    if _client is not None and not MONGO_DB_NAME:
+        try:
+            active_db = _db.name if _db is not None else ""
+            active_col = _users_col.name
+            for db_name in await _client.list_database_names():
+                if db_name in ("admin", "local", "config"):
+                    continue
+                cdb = _client[db_name]
+                for cname in await cdb.list_collection_names():
+                    if db_name == active_db and cname == active_col:
+                        continue
+                    low = cname.lower()
+                    if cname == MONGO_USERS_COLLECTION or any(k in low for k in _USER_COL_KEYWORDS):
+                        ids |= await _read_ids_from_col(cdb[cname], projection)
+        except Exception as exc:
+            logger.debug("Mongo cluster merge skip: %s", exc)
     return ids
 
 

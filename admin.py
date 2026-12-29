@@ -1,4 +1,6 @@
 import asyncio
+import io
+import re
 import time
 
 from aiogram import F, Router
@@ -7,7 +9,16 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from config import BOT_USERNAME, OWNER_ID
-from database.db import ensure_group, get_all_user_ids, get_stats, protect_message, track_message, update_group_field
+from database.db import (
+    ensure_group,
+    get_all_user_ids,
+    get_stats,
+    import_user_ids_bulk,
+    list_mongo_collections,
+    protect_message,
+    track_message,
+    update_group_field,
+)
 from handlers.settings import _is_admin, open_group_selector
 from utils.fonts import announcement_keyboard, announcement_text, fmt
 from utils.imdb import format_movie_card, lookup_movie
@@ -214,6 +225,58 @@ async def cmd_stats(message: Message) -> None:
         f"<b>◈</b>  {fmt('Groups')}: <code>{s['groups']}</code>\n"
         f"<b>◈</b>  {fmt('Movies')}: <code>{s.get('movies', 0)}</code>\n"
         f"<b>◈</b>  {fmt('Queued Deletes')}: <code>{s['queued_deletes']}</code>"
+    )
+
+
+@router.message(Command("checkmongo"))
+async def cmd_check_mongo(message: Message) -> None:
+    """Owner-only: list every database & collection in your MongoDB Atlas cluster."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    cols = await list_mongo_collections()
+    s = await get_stats()
+    if not cols:
+        await message.answer("No MongoDB collections found (or MongoDB not connected).")
+        return
+    lines = "\n".join(f"<b>◈</b>  <code>{c}</code>" for c in cols[:40])
+    await message.answer(
+        f"<b>🗄 {fmt('MONGODB COLLECTIONS')}</b>\n{lines}\n\n"
+        f"<b>◈</b>  {fmt('Total Unique Members (Old + New)')}: <code>{s['users']}</code>\n"
+        f"<i>All old member collections auto-merge into /stats &amp; /broadcast.</i>"
+    )
+
+
+@router.message(Command("importusers"))
+async def cmd_import_users(message: Message, command: CommandObject) -> None:
+    """Owner-only: import old Telegram user IDs from text or replied .txt/.csv/.json file."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+
+    raw_text = (command.args or "").strip()
+    reply_msg = message.reply_to_message
+    if reply_msg:
+        if reply_msg.document:
+            buf = io.BytesIO()
+            await message.bot.download(reply_msg.document, destination=buf)
+            raw_text += " " + buf.getvalue().decode("utf-8", errors="ignore")
+        elif reply_msg.text or reply_msg.caption:
+            raw_text += " " + (reply_msg.text or reply_msg.caption or "")
+
+    found = [int(x) for x in re.findall(r"\b\d{5,15}\b", raw_text)]
+    if not found:
+        await message.answer(
+            "Reply <code>/importusers</code> to a <code>.txt</code> / <code>.json</code> / <code>.csv</code> file "
+            "or paste IDs: <code>/importusers 123456789 987654321</code>"
+        )
+        return
+
+    status = await message.answer(f"<i>{fmt('Importing')} {len(set(found))} {fmt('unique user IDs...')}</i>")
+    saved = await import_user_ids_bulk(found)
+    s = await get_stats()
+    await status.edit_text(
+        f"<b>✓ {fmt('IMPORT COMPLETE')}</b>\n"
+        f"<b>◈</b>  {fmt('Processed')}: <code>{saved}</code>\n"
+        f"<b>◈</b>  {fmt('Total Members Now')}: <code>{s['users']}</code>"
     )
 
 
