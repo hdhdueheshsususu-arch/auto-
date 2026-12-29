@@ -15,7 +15,7 @@ from aiogram.types import (
 
 from config import BANNER_FILE_ID, BANNER_PATH, BOT_USERNAME, SURPRISE_CLEAN_MINUTES
 from database.db import delete_group, ensure_group, schedule_dm_farewell, upsert_user
-from utils.dp_banner import build_rotating_dp_gif
+from utils.dp_banner import build_rotating_dp_gif, build_welcome_gif
 from utils.fonts import (
     back_keyboard,
     help_text,
@@ -26,6 +26,7 @@ from utils.fonts import (
 )
 
 router = Router()
+_START_BANNER_FID: str = ""
 
 
 async def send_surprise_card(message: Message) -> None:
@@ -62,32 +63,50 @@ async def send_surprise_card(message: Message) -> None:
 
 
 async def send_welcome(message: Message) -> None:
+    global _START_BANNER_FID
     me = await message.bot.get_me()
     username = BOT_USERNAME or me.username or ""
-    caption = welcome_caption()
+    caption = welcome_caption()[:1020]
     kb = start_keyboard(username)
+    active_fid = BANNER_FILE_ID or _START_BANNER_FID
 
-    if BANNER_FILE_ID:
+    if active_fid:
         try:
             await message.answer_animation(
-                animation=BANNER_FILE_ID,
+                animation=active_fid,
                 caption=caption,
                 reply_markup=kb,
             )
             return
         except Exception:
-            pass
+            _START_BANNER_FID = ""
 
     if BANNER_PATH and os.path.exists(BANNER_PATH):
         try:
-            await message.answer_animation(
+            sent = await message.answer_animation(
                 animation=FSInputFile(BANNER_PATH),
                 caption=caption,
                 reply_markup=kb,
             )
+            if sent.animation:
+                _START_BANNER_FID = sent.animation.file_id
             return
         except Exception:
             pass
+
+    # Built-in auto-fallback: always send live HD animated Welcome banner even if assets/ GIF is missing!
+    try:
+        gif_bytes = await asyncio.to_thread(build_welcome_gif)
+        sent = await message.answer_animation(
+            animation=BufferedInputFile(gif_bytes, filename="versora_banner.gif"),
+            caption=caption,
+            reply_markup=kb,
+        )
+        if sent.animation:
+            _START_BANNER_FID = sent.animation.file_id
+        return
+    except Exception:
+        pass
 
     await message.answer(caption, reply_markup=kb)
 
