@@ -233,8 +233,13 @@ async def lookup_movie(query: str) -> dict | None:
         return await _fetch_keyless_imdb(session, query)
 
 
-def build_movie_keyboard(movie: dict, movie_key: str, selected_stars: int = 0) -> InlineKeyboardMarkup:
-    """Interactive 4-star rating row (tap ANY 1-4 star to save to Watchlist) + IMDb/Letterboxd/Watchlist buttons."""
+def build_movie_keyboard(
+    movie: dict,
+    movie_key: str,
+    selected_stars: int = 0,
+    in_nextwatch: bool = False,
+) -> InlineKeyboardMarkup:
+    """Interactive 4-star Watched row + Watch Later (/nextwatch) toggle + IMDb/Letterboxd/List buttons."""
     imdb_id = str(movie.get("imdb_id") or "")
     imdb_url = f"https://www.imdb.com/title/{imdb_id}/" if imdb_id.startswith("tt") else "https://www.imdb.com/"
     lb_url = str(movie.get("lb_url") or "")
@@ -247,21 +252,29 @@ def build_movie_keyboard(movie: dict, movie_key: str, selected_stars: int = 0) -
         label = f"{'★' * n} {n}{mark}"
         star_row.append(InlineKeyboardButton(text=label, callback_data=f"wl:r:{movie_key}:{n}"))
 
+    wl_btn_label = f"🕒  {fmt('Saved ✓')}" if in_nextwatch else f"🕒  {fmt('Watch Later')}"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             star_row,
             [
+                InlineKeyboardButton(text=wl_btn_label, callback_data=f"nw:t:{movie_key}"),
                 InlineKeyboardButton(text=f"↗  {fmt('IMDb')}", url=imdb_url),
                 InlineKeyboardButton(text=f"◉  {fmt('Letterboxd')}", url=lb_url),
             ],
             [
-                InlineKeyboardButton(text=f"🎬  {fmt('My Watchlist')}", callback_data="wl:open"),
+                InlineKeyboardButton(text=f"🎬  {fmt('Watchlist')}", callback_data="wl:open"),
+                InlineKeyboardButton(text=f"🕒  {fmt('Next Watch')}", callback_data="nw:open"),
             ],
         ]
     )
 
 
-def format_movie_card(movie: dict, movie_key: str = "", selected_stars: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+def format_movie_card(
+    movie: dict,
+    movie_key: str = "",
+    selected_stars: int = 0,
+    in_nextwatch: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
     lines = [
         f"<b>◉ {fmt(str(movie['title']).upper())} ({escape(str(movie['year']))})</b>",
         DIVIDER,
@@ -269,6 +282,8 @@ def format_movie_card(movie: dict, movie_key: str = "", selected_stars: int = 0)
     if selected_stars > 0:
         stars_bar = "★" * selected_stars + "☆" * (4 - selected_stars)
         lines.append(f"<b>◈</b>  {fmt('Your Rating')}: <b>{stars_bar} ({selected_stars}/4) · {fmt('Watchlisted')}</b>")
+    if in_nextwatch:
+        lines.append(f"<b>◈</b>  {fmt('Queue')}: <b>🕒 {fmt('Saved in /nextwatch')}</b>")
     if movie.get("rating") and movie["rating"] != "N/A":
         lines.append(f"<b>◈</b>  {fmt('IMDb Rating')}: <b>{escape(str(movie['rating']))} / 10</b>")
     if movie.get("type"):
@@ -282,9 +297,9 @@ def format_movie_card(movie: dict, movie_key: str = "", selected_stars: int = 0)
         lines.append(f"<b>◈</b>  {fmt('IMDb ID')}: <code>{escape(str(movie['imdb_id']))}</code>")
     if movie.get("plot"):
         lines.append(f"<blockquote>{escape(str(movie['plot']))}</blockquote>")
-    lines.append(f"<i>{fmt('Tap 1–4 stars below to add to your Watchlist · /watchlist')}</i>")
+    lines.append(f"<i>{fmt('Tap 1–4★ for /watchlist · 🕒 Watch Later for /nextwatch')}</i>")
 
-    kb = build_movie_keyboard(movie, movie_key or str(movie.get("imdb_id") or "tmp"), selected_stars)
+    kb = build_movie_keyboard(movie, movie_key or str(movie.get("imdb_id") or "tmp"), selected_stars, in_nextwatch)
     return "\n".join(lines), kb
 
 
