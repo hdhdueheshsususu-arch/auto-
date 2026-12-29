@@ -22,6 +22,7 @@ _users_col: Any = None
 _groups_col: Any = None
 _watchlists_col: Any = None
 _nextwatch_col: Any = None
+_protected_col: Any = None
 
 _FALLBACK_COLLECTIONS = ("users", "user", "members", "col", "subscribers")
 _ID_FIELDS = ("user_id", "id", "tg_id", "telegram_id", "chat_id", "_id")
@@ -69,7 +70,7 @@ async def _pick_users_collection(db) -> Any:
 
 
 async def init_mongo() -> bool:
-    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col
     if not MONGO_URI:
         logger.info("MONGO_URI not set — using local SQLite only.")
         return False
@@ -124,6 +125,7 @@ async def init_mongo() -> bool:
         _groups_col = None
         _watchlists_col = None
         _nextwatch_col = None
+        _protected_col = None
         return False
 
     try:
@@ -165,6 +167,7 @@ async def init_mongo() -> bool:
         _groups_col = db["groups"]
         _watchlists_col = db["watchlists"]
         _nextwatch_col = db["nextwatch"]
+        _protected_col = db["protected_messages"]
         try:
             est_count = await col.estimated_document_count()
         except Exception:
@@ -172,6 +175,7 @@ async def init_mongo() -> bool:
         await _restore_groups_from_mongo()
         await _restore_watchlists_from_mongo()
         await _restore_nextwatch_from_mongo()
+        await _restore_protected_from_mongo()
         try:
             grp_count = await _groups_col.estimated_document_count()
         except Exception:
@@ -196,6 +200,7 @@ async def init_mongo() -> bool:
         _groups_col = None
         _watchlists_col = None
         _nextwatch_col = None
+        _protected_col = None
         return False
 
 
@@ -223,6 +228,7 @@ async def _restore_groups_from_mongo() -> None:
                     int(doc.get("last_announce_at") or 0),
                     int(doc.get("instant_delete_enabled") or 0),
                     max(1, int(doc.get("instant_delete_seconds") or 2)),
+                    int(doc.get("instant_delete_all") or 0),
                 )
             )
         if rows:
@@ -233,8 +239,8 @@ async def _restore_groups_from_mongo() -> None:
                         chat_id, title, clean_enabled, clean_interval,
                         announce_enabled, announce_interval, announce_text,
                         delete_prev_announce, last_announce_msg_id, last_announce_at,
-                        instant_delete_enabled, instant_delete_seconds
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        instant_delete_enabled, instant_delete_seconds, instant_delete_all
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -388,7 +394,7 @@ async def get_mongo_user_ids() -> set[int]:
 
 
 async def close_mongo() -> None:
-    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col
     if _client is not None:
         try:
             _client.close()
@@ -400,6 +406,7 @@ async def close_mongo() -> None:
     _groups_col = None
     _watchlists_col = None
     _nextwatch_col = None
+    _protected_col = None
 
 
 async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
@@ -461,7 +468,8 @@ async def init_db() -> None:
                 last_announce_msg_id INTEGER DEFAULT 0,
                 last_announce_at INTEGER DEFAULT 0,
                 instant_delete_enabled INTEGER DEFAULT 0,
-                instant_delete_seconds INTEGER DEFAULT 2
+                instant_delete_seconds INTEGER DEFAULT 2,
+                instant_delete_all INTEGER DEFAULT 0
             )
             """
         )
@@ -546,6 +554,7 @@ async def init_db() -> None:
                 "last_announce_at": "INTEGER DEFAULT 0",
                 "instant_delete_enabled": "INTEGER DEFAULT 0",
                 "instant_delete_seconds": "INTEGER DEFAULT 2",
+                "instant_delete_all": "INTEGER DEFAULT 0",
             },
         )
 
@@ -659,6 +668,7 @@ async def update_group_field(chat_id: int, field: str, value) -> None:
         "last_announce_at",
         "instant_delete_enabled",
         "instant_delete_seconds",
+        "instant_delete_all",
     }
     if field not in allowed:
         raise ValueError(f"Unsupported field: {field}")
@@ -733,18 +743,49 @@ async def get_all_groups() -> list[dict]:
         return [dict(r) for r in rows]
 
 
+async def _restore_protected_from_mongo() -> None:
+    """Restore protected broadcast message IDs from MongoDB so /clean never deletes broadcasts."""
+    if _protected_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _protected_col.find({}):
+            cid = doc.get("chat_id")
+            mid = doc.get("message_id")
+            if cid and mid:
+                rows.append((int(cid), int(mid)))
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    "INSERT OR IGNORE INTO protected_messages (chat_id, message_id) VALUES (?, ?)",
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Restore protected_messages from Mongo skipped: %s", exc)
+
+
 async def protect_message(chat_id: int, message_id: int) -> None:
-    """Mark a broadcast/announcement message so Auto Clean NEVER deletes it."""
+    """Mark a broadcast/announcement message so Auto Clean and DM /clean NEVER delete it."""
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
             "INSERT OR IGNORE INTO protected_messages (chat_id, message_id) VALUES (?, ?)",
-            (chat_id, message_id),
+            (int(chat_id), int(message_id)),
         )
         await db.execute(
             "DELETE FROM tracked_messages WHERE chat_id = ? AND message_id = ?",
-            (chat_id, message_id),
+            (int(chat_id), int(message_id)),
         )
         await db.commit()
+    if _protected_col is not None:
+        try:
+            await _protected_col.update_one(
+                {"chat_id": int(chat_id), "message_id": int(message_id)},
+                {"$set": {"chat_id": int(chat_id), "message_id": int(message_id)}},
+                upsert=True,
+            )
+        except Exception:
+            pass
 
 
 async def unprotect_message(chat_id: int, message_id: int) -> None:
@@ -752,18 +793,37 @@ async def unprotect_message(chat_id: int, message_id: int) -> None:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
             "DELETE FROM protected_messages WHERE chat_id = ? AND message_id = ?",
-            (chat_id, message_id),
+            (int(chat_id), int(message_id)),
         )
         await db.commit()
+    if _protected_col is not None:
+        try:
+            await _protected_col.delete_one({"chat_id": int(chat_id), "message_id": int(message_id)})
+        except Exception:
+            pass
 
 
 async def is_message_protected(chat_id: int, message_id: int) -> bool:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cur = await db.execute(
             "SELECT 1 FROM protected_messages WHERE chat_id = ? AND message_id = ? LIMIT 1",
-            (chat_id, message_id),
+            (int(chat_id), int(message_id)),
         )
         return (await cur.fetchone()) is not None
+
+
+async def get_protected_message_ids(chat_id: int) -> set[int]:
+    """Return every protected broadcast message_id for a chat (never deleted by /clean)."""
+    ids: set[int] = set()
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute(
+            "SELECT message_id FROM protected_messages WHERE chat_id = ?",
+            (int(chat_id),),
+        )
+        for row in await cur.fetchall():
+            if row and row[0]:
+                ids.add(int(row[0]))
+    return ids
 
 
 async def track_message(chat_id: int, message_id: int, delay_minutes: int) -> None:
