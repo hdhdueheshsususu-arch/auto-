@@ -23,6 +23,8 @@ _groups_col: Any = None
 _watchlists_col: Any = None
 _nextwatch_col: Any = None
 _protected_col: Any = None
+_settings_col: Any = None
+_posted_updates_col: Any = None
 
 _FALLBACK_COLLECTIONS = ("users", "user", "members", "col", "subscribers")
 _ID_FIELDS = ("user_id", "id", "tg_id", "telegram_id", "chat_id", "_id")
@@ -70,7 +72,7 @@ async def _pick_users_collection(db) -> Any:
 
 
 async def init_mongo() -> bool:
-    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col, _settings_col, _posted_updates_col
     if not MONGO_URI:
         logger.info("MONGO_URI not set — using local SQLite only.")
         return False
@@ -126,6 +128,8 @@ async def init_mongo() -> bool:
         _watchlists_col = None
         _nextwatch_col = None
         _protected_col = None
+        _settings_col = None
+        _posted_updates_col = None
         return False
 
     try:
@@ -168,6 +172,8 @@ async def init_mongo() -> bool:
         _watchlists_col = db["watchlists"]
         _nextwatch_col = db["nextwatch"]
         _protected_col = db["protected_messages"]
+        _settings_col = db["bot_settings"]
+        _posted_updates_col = db["posted_updates"]
         try:
             est_count = await col.estimated_document_count()
         except Exception:
@@ -176,6 +182,8 @@ async def init_mongo() -> bool:
         await _restore_watchlists_from_mongo()
         await _restore_nextwatch_from_mongo()
         await _restore_protected_from_mongo()
+        await _restore_settings_from_mongo()
+        await _restore_posted_updates_from_mongo()
         try:
             grp_count = await _groups_col.estimated_document_count()
         except Exception:
@@ -201,6 +209,8 @@ async def init_mongo() -> bool:
         _watchlists_col = None
         _nextwatch_col = None
         _protected_col = None
+        _settings_col = None
+        _posted_updates_col = None
         return False
 
 
@@ -394,7 +404,7 @@ async def get_mongo_user_ids() -> set[int]:
 
 
 async def close_mongo() -> None:
-    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col, _settings_col, _posted_updates_col
     if _client is not None:
         try:
             _client.close()
@@ -407,6 +417,8 @@ async def close_mongo() -> None:
     _watchlists_col = None
     _nextwatch_col = None
     _protected_col = None
+    _settings_col = None
+    _posted_updates_col = None
 
 
 async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
@@ -596,6 +608,34 @@ async def init_db() -> None:
         )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_farewells_due ON dm_farewells(run_after)"
+        )
+
+        # Persistent bot key-value settings (updates channel, autopost toggle, monthly tracker)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+            """
+        )
+
+        # Deduplicated OTT & movie release updates posted to the updates channel
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS posted_updates (
+                update_key TEXT PRIMARY KEY,
+                category TEXT,
+                title TEXT,
+                platform TEXT DEFAULT '',
+                release_date TEXT DEFAULT '',
+                url TEXT DEFAULT '',
+                posted_at INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posted_updates_at ON posted_updates(posted_at)"
         )
         await db.commit()
 
@@ -1338,3 +1378,152 @@ async def get_top_cinephiles(limit: int = 10) -> list[dict]:
     for r in rows:
         r["rank"] = get_cinema_rank(int(r.get("watched_count") or 0))
     return rows
+
+
+async def _restore_settings_from_mongo() -> None:
+    if _settings_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _settings_col.find({}):
+            k = str(doc.get("key") or "").strip()
+            if not k:
+                continue
+            rows.append((k, str(doc.get("value") if doc.get("value") is not None else "")))
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Mongo settings restore skip: %s", exc)
+
+
+async def _restore_posted_updates_from_mongo() -> None:
+    if _posted_updates_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _posted_updates_col.find({}).sort("posted_at", -1).limit(500):
+            uk = str(doc.get("update_key") or "").strip()
+            if not uk:
+                continue
+            rows.append((
+                uk,
+                str(doc.get("category") or "ott"),
+                str(doc.get("title") or ""),
+                str(doc.get("platform") or ""),
+                str(doc.get("release_date") or ""),
+                str(doc.get("url") or ""),
+                int(doc.get("posted_at") or 0),
+            ))
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    "INSERT OR IGNORE INTO posted_updates "
+                    "(update_key, category, title, platform, release_date, url, posted_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Mongo posted_updates restore skip: %s", exc)
+
+
+async def get_bot_setting(key: str, default: str = "") -> str:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute("SELECT value FROM bot_settings WHERE key=?", (key,))
+        row = await cur.fetchone()
+    if row is None or row[0] is None:
+        return default
+    return str(row[0])
+
+
+async def set_bot_setting(key: str, value: str) -> None:
+    val = str(value)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, val),
+        )
+        await db.commit()
+    if _settings_col is not None:
+        try:
+            await _settings_col.update_one(
+                {"key": key},
+                {"$set": {"key": key, "value": val, "updated_at": int(time.time())}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("Mongo settings sync skip: %s", exc)
+
+
+async def is_update_posted(update_key: str) -> bool:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute("SELECT 1 FROM posted_updates WHERE update_key=?", (update_key,))
+        return (await cur.fetchone()) is not None
+
+
+async def count_all_posted_updates() -> int:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM posted_updates")
+        row = await cur.fetchone()
+    return int(row[0]) if row else 0
+
+
+async def mark_update_posted(
+    update_key: str,
+    category: str,
+    title: str,
+    platform: str = "",
+    release_date: str = "",
+    url: str = "",
+) -> None:
+    now = int(time.time())
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO posted_updates "
+            "(update_key, category, title, platform, release_date, url, posted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (update_key, category, title[:200], platform[:80], release_date[:80], url[:500], now),
+        )
+        await db.commit()
+    if _posted_updates_col is not None:
+        try:
+            await _posted_updates_col.update_one(
+                {"update_key": update_key},
+                {
+                    "$set": {
+                        "update_key": update_key,
+                        "category": category,
+                        "title": title[:200],
+                        "platform": platform[:80],
+                        "release_date": release_date[:80],
+                        "url": url[:500],
+                        "posted_at": now,
+                    }
+                },
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("Mongo posted_updates sync skip: %s", exc)
+
+
+async def get_recent_posted_updates(limit: int = 12, since_ts: int = 0) -> list[dict]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        if since_ts > 0:
+            cur = await db.execute(
+                "SELECT * FROM posted_updates WHERE posted_at >= ? ORDER BY posted_at DESC LIMIT ?",
+                (int(since_ts), max(1, min(100, int(limit)))),
+            )
+        else:
+            cur = await db.execute(
+                "SELECT * FROM posted_updates ORDER BY posted_at DESC LIMIT ?",
+                (max(1, min(100, int(limit))),),
+            )
+        return [dict(r) for r in await cur.fetchall()]
