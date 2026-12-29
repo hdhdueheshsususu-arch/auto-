@@ -393,6 +393,41 @@ async def cb_open_nextwatch(callback: CallbackQuery) -> None:
     await _send_nextwatch_card(callback.bot, callback.message.chat.id, callback.from_user)
 
 
+@router.message(Command("profile", "card", "me", ignore_case=True))
+async def cmd_profile_card(message: Message) -> None:
+    if not message.from_user:
+        return
+    from handlers.start import send_profile_card
+    status = await message.answer(f"<i>{fmt('Rendering your animated Cinema Passport...')}</i>")
+    try:
+        await send_profile_card(message.bot, message.chat.id, message.from_user)
+        await status.delete()
+    except Exception as exc:
+        await status.edit_text(f"Could not render Cinema Passport: <code>{escape(str(exc))}</code>")
+
+
+@router.message(Command("pick", "tonight", ignore_case=True))
+async def cmd_pick(message: Message) -> None:
+    from handlers.start import send_movie_pick
+    await send_movie_pick(message)
+
+
+@router.message(Command("mood", ignore_case=True))
+async def cmd_mood(message: Message) -> None:
+    from utils.fonts import mood_keyboard
+    await message.answer(
+        f"<b>🎭 {fmt('MOOD MOVIE PICKER')}</b>\n{DIVIDER}\n"
+        f"<blockquote>{fmt('Pick your vibe right now and get a hand-picked cinema gem with 4★ rating & Watch Later!')}</blockquote>",
+        reply_markup=mood_keyboard(),
+    )
+
+
+@router.message(Command("top", "leaderboard", ignore_case=True))
+async def cmd_top_cinephiles(message: Message) -> None:
+    from handlers.start import send_leaderboard
+    await send_leaderboard(message)
+
+
 @router.message(Command("setannouncement"))
 async def cmd_set_announcement(message: Message, command: CommandObject) -> None:
     # In bot DM: always open Select Your Group first!
@@ -473,6 +508,30 @@ async def cmd_autoclean(message: Message, command: CommandObject) -> None:
         await message.answer(f"<b>✓ {fmt('Auto Clean Set To')}</b> <code>{mins} min</code>")
     else:
         await message.reply("Usage: <code>/autoclean on | off | 60</code>")
+
+
+@router.message(Command("instantdel", "autodelete", "2sdel", ignore_case=True))
+async def cmd_instant_delete(message: Message, command: CommandObject) -> None:
+    if message.chat.type == "private":
+        await open_group_selector(message, message.from_user.id, purpose="panel")
+        return
+    if not await _is_admin(message.bot, message.chat.id, message.from_user.id):
+        return
+    arg = (command.args or "").strip().lower()
+    await ensure_group(message.chat.id, message.chat.title or "Group")
+    if arg in ("on", "enable", "1"):
+        await update_group_field(message.chat.id, "instant_delete_enabled", 1)
+        await message.answer(f"<b>⚡ {fmt('Member Auto Delete Enabled')}</b> · <code>2 sec</code>")
+    elif arg in ("off", "disable", "0"):
+        await update_group_field(message.chat.id, "instant_delete_enabled", 0)
+        await message.answer(f"<b>✓ {fmt('Member Auto Delete Disabled')}</b>")
+    elif arg.isdigit():
+        sec = max(1, min(60, int(arg)))
+        await update_group_field(message.chat.id, "instant_delete_seconds", sec)
+        await update_group_field(message.chat.id, "instant_delete_enabled", 1)
+        await message.answer(f"<b>⚡ {fmt('Member Auto Delete Set To')}</b> <code>{sec} sec</code>")
+    else:
+        await message.reply("Usage: <code>/instantdel on | off | 2</code>")
 
 
 @router.message(Command("fileid"))
@@ -631,11 +690,26 @@ async def cmd_import_users(message: Message, command: CommandObject) -> None:
     )
 
 
-# Track ordinary group messages for Auto Clean (must stay at the bottom of the router)
+# Track ordinary group messages for Auto Clean & 2s Member Delete fallback (must stay at the bottom of the router)
 @router.message(F.chat.type.in_({"group", "supergroup"}))
 async def track_group_message(message: Message) -> None:
+    group = await ensure_group(message.chat.id, message.chat.title or "Group")
+    if group.get("instant_delete_enabled") and message.bot is not None:
+        is_anon_admin = bool(message.sender_chat and message.sender_chat.id == message.chat.id)
+        is_adm = is_anon_admin or (
+            message.from_user is not None
+            and await _is_admin(message.bot, message.chat.id, message.from_user.id)
+        )
+        if not is_adm:
+            from utils.scheduler import schedule_instant_delete
+            schedule_instant_delete(
+                message.bot,
+                message.chat.id,
+                message.message_id,
+                int(group.get("instant_delete_seconds") or 2),
+            )
+            return
     if message.text and message.text.startswith("/"):
         return
-    group = await ensure_group(message.chat.id, message.chat.title or "Group")
     if group.get("clean_enabled"):
         await track_message(message.chat.id, message.message_id, int(group.get("clean_interval") or 60))
