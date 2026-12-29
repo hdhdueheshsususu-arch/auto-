@@ -18,6 +18,7 @@ logger = logging.getLogger("versora.mongo")
 _client: Any = None
 _db: Any = None
 _users_col: Any = None
+_groups_col: Any = None
 
 _FALLBACK_COLLECTIONS = ("users", "user", "members", "col", "subscribers")
 _ID_FIELDS = ("user_id", "id", "tg_id", "telegram_id", "chat_id", "_id")
@@ -120,11 +121,23 @@ async def init_mongo() -> bool:
         _client = client
         _db = db
         _users_col = col
+        _groups_col = db["groups"]
         try:
             est_count = await col.estimated_document_count()
         except Exception:
             est_count = 0
-        logger.info("MongoDB connected: db=%s collection=%s (%d members)", db.name, col.name, est_count)
+        await _restore_groups_from_mongo()
+        try:
+            grp_count = await _groups_col.estimated_document_count()
+        except Exception:
+            grp_count = 0
+        logger.info(
+            "MongoDB connected: db=%s collection=%s (%d members, %d groups)",
+            db.name,
+            col.name,
+            est_count,
+            grp_count,
+        )
         if est_count == 0:
             summary = await list_mongo_collections()
             if summary:
@@ -135,7 +148,64 @@ async def init_mongo() -> bool:
         _client = None
         _db = None
         _users_col = None
+        _groups_col = None
         return False
+
+
+async def _restore_groups_from_mongo() -> None:
+    """Restore saved groups and their settings from MongoDB into local SQLite on startup."""
+    if _groups_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _groups_col.find({}):
+            cid = doc.get("chat_id")
+            if not cid:
+                continue
+            rows.append(
+                (
+                    int(cid),
+                    str(doc.get("title") or "Group"),
+                    int(doc.get("clean_enabled") or 0),
+                    int(doc.get("clean_interval") or DEFAULT_CLEAN_INTERVAL or 60),
+                    int(doc.get("announce_enabled") or 0),
+                    int(doc.get("announce_interval") or DEFAULT_ANNOUNCE_INTERVAL or 1),
+                    str(doc.get("announce_text") or ""),
+                    int(doc.get("delete_prev_announce") or 0),
+                    int(doc.get("last_announce_msg_id") or 0),
+                    int(doc.get("last_announce_at") or 0),
+                )
+            )
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    """
+                    INSERT OR IGNORE INTO groups (
+                        chat_id, title, clean_enabled, clean_interval,
+                        announce_enabled, announce_interval, announce_text,
+                        delete_prev_announce, last_announce_msg_id, last_announce_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Restore groups from Mongo skipped: %s", exc)
+
+
+async def _sync_group_to_mongo(group: dict) -> None:
+    if _groups_col is None or not group.get("chat_id"):
+        return
+    try:
+        payload = dict(group)
+        payload.pop("_id", None)
+        await _groups_col.update_one(
+            {"chat_id": int(group["chat_id"])},
+            {"$set": payload},
+            upsert=True,
+        )
+    except Exception as exc:
+        logger.debug("Sync group to Mongo skipped: %s", exc)
 
 
 async def list_mongo_collections() -> list[str]:
@@ -445,7 +515,10 @@ async def ensure_group(chat_id: int, title: str = "Group") -> dict:
         await db.commit()
         cur = await db.execute("SELECT * FROM groups WHERE chat_id = ?", (chat_id,))
         row = await cur.fetchone()
-        return dict(row) if row else {}
+        group = dict(row) if row else {}
+    if group:
+        await _sync_group_to_mongo(group)
+    return group
 
 
 async def update_group_field(chat_id: int, field: str, value) -> None:
@@ -470,6 +543,15 @@ async def update_group_field(chat_id: int, field: str, value) -> None:
                 (value, chat_id),
             )
         await db.commit()
+    if _groups_col is not None:
+        try:
+            await _groups_col.update_one(
+                {"chat_id": int(chat_id)},
+                {"$set": {field: value, "chat_id": int(chat_id)}},
+                upsert=True,
+            )
+        except Exception:
+            pass
 
 
 async def get_group(chat_id: int) -> dict | None:
@@ -484,6 +566,11 @@ async def delete_group(chat_id: int) -> None:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute("DELETE FROM groups WHERE chat_id = ?", (chat_id,))
         await db.commit()
+    if _groups_col is not None:
+        try:
+            await _groups_col.delete_one({"chat_id": int(chat_id)})
+        except Exception:
+            pass
 
 
 async def get_all_groups() -> list[dict]:

@@ -49,6 +49,7 @@ async def send_surprise_card(message: Message) -> None:
         user.full_name or "Member",
         user.id,
         dp_bytes,
+        user.username,
     )
     sent = await message.answer_animation(
         animation=BufferedInputFile(gif_bytes, filename=f"versora_{user.id}.gif"),
