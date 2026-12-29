@@ -14,7 +14,7 @@ def _ensure_local_packages() -> None:
     """Resolve database/, handlers/, and utils/ even if flat, wrong-cased, or nested one folder deep."""
     expected = {
         "database": ["db.py"],
-        "utils": ["fonts.py", "dp_banner.py", "imdb.py", "scheduler.py"],
+        "utils": ["fonts.py", "dp_banner.py", "imdb.py", "scheduler.py", "releases.py"],
         "handlers": ["start.py", "settings.py", "admin.py"],
     }
 
