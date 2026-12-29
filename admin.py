@@ -71,17 +71,16 @@ async def cmd_announce_now(message: Message) -> None:
         return
     group = await ensure_group(message.chat.id, message.chat.title or "Group")
     body = (group.get("announce_text") or "").strip()
+    prev_msg_id = int(group.get("last_announce_msg_id") or group.get("last_announcement_id") or 0)
     me = await message.bot.get_me()
-    from utils.scheduler import send_group_announcement_banner
-    sent = await send_group_announcement_banner(
+    from utils.scheduler import post_group_announcement_replace_old
+    await post_group_announcement_replace_old(
         bot=message.bot,
         chat_id=message.chat.id,
         caption=announcement_text(body),
         reply_markup=announcement_keyboard(me.username or BOT_USERNAME),
+        prev_msg_id=prev_msg_id,
     )
-    await protect_message(message.chat.id, sent.message_id)
-    await update_group_field(message.chat.id, "last_announce_msg_id", sent.message_id)
-    await update_group_field(message.chat.id, "last_announce_at", int(time.time()))
 
 
 @router.message(Command("clearannounce"))
@@ -190,6 +189,7 @@ async def cmd_broadcast(message: Message, command: CommandObject) -> None:
 
     await status.edit_text(
         f"<b>✓ {fmt('BROADCAST COMPLETE')}</b>\n"
+        f"<b>◈</b>  {fmt('Total Members')}: <code>{len(user_ids)}</code>\n"
         f"<b>◈</b>  {fmt('Delivered')}: <code>{sent_ok}</code>\n"
         f"<b>◈</b>  {fmt('Failed')}: <code>{failed}</code>"
     )
@@ -201,9 +201,16 @@ async def cmd_stats(message: Message) -> None:
     if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
         return
     s = await get_stats()
+    mongo_line = (
+        f"<code>{s['mongo_users']}</code> ({s['mongo_source']})"
+        if s.get("mongo_connected")
+        else "<i>Not connected (add MONGO_URI in .env)</i>"
+    )
     await message.answer(
         f"<b>📊 {fmt('BOT STATISTICS')}</b>\n"
-        f"<b>◈</b>  {fmt('Users')}: <code>{s['users']}</code>\n"
+        f"<b>◈</b>  {fmt('Total Members')}: <code>{s['users']}</code>\n"
+        f"<b>◈</b>  {fmt('MongoDB Members')}: {mongo_line}\n"
+        f"<b>◈</b>  {fmt('Local SQLite Users')}: <code>{s.get('sqlite_users', 0)}</code>\n"
         f"<b>◈</b>  {fmt('Groups')}: <code>{s['groups']}</code>\n"
         f"<b>◈</b>  {fmt('Movies')}: <code>{s.get('movies', 0)}</code>\n"
         f"<b>◈</b>  {fmt('Queued Deletes')}: <code>{s['queued_deletes']}</code>"

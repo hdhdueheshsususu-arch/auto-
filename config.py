@@ -33,3 +33,8 @@ BRAND_NAME = os.getenv("BRAND_NAME", "Versora").strip()
 BRAND_SUBTITLE = os.getenv("BRAND_SUBTITLE", "All-in-One Group Management System").strip()
 
 DATABASE_PATH = os.getenv("DATABASE_PATH", "database/movie_bot.db").strip()
+
+# Optional MongoDB connection (syncs old members for /stats & /broadcast)
+MONGO_URI = os.getenv("MONGO_URI", "").strip()
+MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "").strip()
+MONGO_USERS_COLLECTION = os.getenv("MONGO_USERS_COLLECTION", "users").strip() or "users"

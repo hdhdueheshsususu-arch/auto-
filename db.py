@@ -3,6 +3,12 @@ import time
 import aiosqlite
 
 from config import DATABASE_PATH, DEFAULT_ANNOUNCE_INTERVAL, DEFAULT_CLEAN_INTERVAL
+from database.mongo import (
+    get_mongo_info,
+    get_mongo_user_ids,
+    init_mongo,
+    upsert_mongo_user,
+)
 
 
 async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
@@ -17,7 +23,7 @@ async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[st
 async def init_db() -> None:
     os.makedirs(os.path.dirname(DATABASE_PATH) or ".", exist_ok=True)
     clean_default = int(DEFAULT_CLEAN_INTERVAL or 60)
-    announce_default = int(DEFAULT_ANNOUNCE_INTERVAL or 60)
+    announce_default = int(DEFAULT_ANNOUNCE_INTERVAL or 1)
 
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute("PRAGMA journal_mode=WAL;")
@@ -133,6 +139,8 @@ async def init_db() -> None:
         )
         await db.commit()
 
+    await init_mongo()
+
 
 async def save_group(chat_id: int, title: str = "Group") -> None:
     """Backward-compatible helper from your original db.py."""
@@ -152,6 +160,7 @@ async def upsert_user(user_id: int, first_name: str, username: str | None) -> No
             (user_id, first_name, username or "", int(time.time())),
         )
         await db.commit()
+    await upsert_mongo_user(user_id, first_name, username)
 
 
 async def ensure_group(chat_id: int, title: str = "Group") -> dict:
@@ -163,7 +172,7 @@ async def ensure_group(chat_id: int, title: str = "Group") -> dict:
             VALUES (?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title
             """,
-            (chat_id, title, int(DEFAULT_CLEAN_INTERVAL or 60), int(DEFAULT_ANNOUNCE_INTERVAL or 60)),
+            (chat_id, title, int(DEFAULT_CLEAN_INTERVAL or 60), int(DEFAULT_ANNOUNCE_INTERVAL or 1)),
         )
         await db.commit()
         cur = await db.execute("SELECT * FROM groups WHERE chat_id = ?", (chat_id,))
@@ -231,6 +240,16 @@ async def protect_message(chat_id: int, message_id: int) -> None:
         await db.commit()
 
 
+async def unprotect_message(chat_id: int, message_id: int) -> None:
+    """Remove protection when a newer group broadcast replaces an older one."""
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "DELETE FROM protected_messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+        await db.commit()
+
+
 async def is_message_protected(chat_id: int, message_id: int) -> bool:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cur = await db.execute(
@@ -273,11 +292,18 @@ async def delete_tracked_ids(ids: list[int]) -> None:
         await db.commit()
 
 
-async def get_all_user_ids() -> list[int]:
+async def _get_sqlite_user_ids() -> set[int]:
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cur = await db.execute("SELECT user_id FROM users")
         rows = await cur.fetchall()
-        return [int(r[0]) for r in rows]
+        return {int(r[0]) for r in rows if r and r[0]}
+
+
+async def get_all_user_ids() -> list[int]:
+    """Merge unique user IDs from BOTH local SQLite and old MongoDB members."""
+    sqlite_ids = await _get_sqlite_user_ids()
+    mongo_ids = await get_mongo_user_ids()
+    return sorted(sqlite_ids | mongo_ids)
 
 
 async def schedule_dm_farewell(chat_id: int, message_ids: list[int], delay_minutes: int = 10) -> None:
@@ -313,13 +339,20 @@ async def delete_farewell_ids(ids: list[int]) -> None:
 
 
 async def get_stats() -> dict:
+    sqlite_ids = await _get_sqlite_user_ids()
+    mongo_ids = await get_mongo_user_ids()
+    mongo_info = await get_mongo_info()
+    total_unique = len(sqlite_ids | mongo_ids)
     async with aiosqlite.connect(DATABASE_PATH) as db:
-        u = await (await db.execute("SELECT COUNT(*) FROM users")).fetchone()
         g = await (await db.execute("SELECT COUNT(*) FROM groups")).fetchone()
         m = await (await db.execute("SELECT COUNT(*) FROM movies")).fetchone()
         q = await (await db.execute("SELECT COUNT(*) FROM tracked_messages")).fetchone()
         return {
-            "users": u[0] if u else 0,
+            "users": total_unique,
+            "sqlite_users": len(sqlite_ids),
+            "mongo_users": len(mongo_ids),
+            "mongo_connected": mongo_info["connected"],
+            "mongo_source": f"{mongo_info['db']}.{mongo_info['collection']}" if mongo_info["connected"] else "",
             "groups": g[0] if g else 0,
             "movies": m[0] if m else 0,
             "queued_deletes": q[0] if q else 0,

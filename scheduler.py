@@ -23,6 +23,7 @@ from database.db import (
     get_all_groups,
     is_message_protected,
     protect_message,
+    unprotect_message,
     update_group_field,
 )
 from utils.dp_banner import build_thanks_gif
@@ -150,6 +151,34 @@ async def send_group_announcement_banner(bot: Bot, chat_id: int, caption: str, r
     )
 
 
+async def post_group_announcement_replace_old(
+    bot: Bot,
+    chat_id: int,
+    caption: str,
+    reply_markup,
+    prev_msg_id: int = 0,
+):
+    """Send new group broadcast, protect it from Auto Clean, and delete the previous broadcast."""
+    sent = await send_group_announcement_banner(
+        bot=bot,
+        chat_id=chat_id,
+        caption=caption,
+        reply_markup=reply_markup,
+    )
+    await protect_message(chat_id, sent.message_id)
+    if prev_msg_id and prev_msg_id != sent.message_id:
+        await unprotect_message(chat_id, prev_msg_id)
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=prev_msg_id)
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+        except Exception as exc:
+            logger.debug("Old broadcast delete skip in %s: %s", chat_id, exc)
+    await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
+    await update_group_field(chat_id, "last_announce_at", int(time.time()))
+    return sent
+
+
 async def _run_auto_announcements(bot: Bot) -> None:
     now = int(time.time())
     groups = await get_all_groups()
@@ -175,17 +204,15 @@ async def _run_auto_announcements(bot: Bot) -> None:
             continue
 
         chat_id = g["chat_id"]
-        # Broadcast messages are ALWAYS protected and never auto-deleted
+        prev_msg_id = int(g.get("last_announce_msg_id") or g.get("last_announcement_id") or 0)
         try:
-            sent = await send_group_announcement_banner(
+            await post_group_announcement_replace_old(
                 bot=bot,
                 chat_id=chat_id,
                 caption=announcement_text(text),
                 reply_markup=kb,
+                prev_msg_id=prev_msg_id,
             )
-            await protect_message(chat_id, sent.message_id)
-            await update_group_field(chat_id, "last_announce_msg_id", sent.message_id)
-            await update_group_field(chat_id, "last_announce_at", now)
         except TelegramForbiddenError:
             await update_group_field(chat_id, "announce_enabled", 0)
         except TelegramRetryAfter as exc:

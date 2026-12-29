@@ -14,6 +14,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN, BRAND_NAME
 from database.db import init_db
+from database.mongo import close_mongo
 from handlers import admin, settings, start
 from utils.scheduler import start_background_tasks
 
@@ -52,6 +53,7 @@ async def main() -> None:
         except asyncio.CancelledError:
             pass
         await bot.session.close()
+        await close_mongo()
 
 
 if __name__ == "__main__":
