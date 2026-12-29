@@ -19,7 +19,7 @@ from aiogram.types import (
     Message,
 )
 
-from config import BANNER_FILE_ID, BANNER_PATH, BOT_USERNAME, BRAND_NAME, SURPRISE_CLEAN_MINUTES
+from config import BANNER_FILE_ID, BANNER_PATH, BOT_USERNAME, BRAND_NAME, OWNER_ID, SURPRISE_CLEAN_MINUTES
 from database.db import (
     delete_group,
     ensure_group,
@@ -31,7 +31,11 @@ from database.db import (
 from utils.dp_banner import build_profile_card_gif, build_rotating_dp_gif, build_welcome_gif
 from utils.fonts import (
     DIVIDER,
+    about_keyboard,
+    about_text,
     back_keyboard,
+    favourites_keyboard,
+    favourites_text,
     fmt,
     help_text,
     mood_keyboard,
@@ -384,6 +388,31 @@ async def cb_help(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     text = help_text()
     kb = back_keyboard(show_settings=True)
+    if call.message.animation or call.message.photo:
+        await call.message.edit_caption(caption=text, reply_markup=kb)
+    else:
+        await call.message.edit_text(text=text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data == "menu:fav")
+async def cb_favourites(call: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    is_own = bool(OWNER_ID and call.from_user and call.from_user.id == OWNER_ID)
+    text = favourites_text()
+    kb = favourites_keyboard(is_owner=is_own)
+    if call.message.animation or call.message.photo:
+        await call.message.edit_caption(caption=text, reply_markup=kb)
+    else:
+        await call.message.edit_text(text=text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data == "menu:about")
+async def cb_about(call: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    text = about_text()
+    kb = about_keyboard()
     if call.message.animation or call.message.photo:
         await call.message.edit_caption(caption=text, reply_markup=kb)
     else:
