@@ -21,6 +21,7 @@ _db: Any = None
 _users_col: Any = None
 _groups_col: Any = None
 _watchlists_col: Any = None
+_nextwatch_col: Any = None
 
 _FALLBACK_COLLECTIONS = ("users", "user", "members", "col", "subscribers")
 _ID_FIELDS = ("user_id", "id", "tg_id", "telegram_id", "chat_id", "_id")
@@ -68,7 +69,7 @@ async def _pick_users_collection(db) -> Any:
 
 
 async def init_mongo() -> bool:
-    global _client, _db, _users_col, _groups_col, _watchlists_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col
     if not MONGO_URI:
         logger.info("MONGO_URI not set — using local SQLite only.")
         return False
@@ -122,6 +123,7 @@ async def init_mongo() -> bool:
         _users_col = None
         _groups_col = None
         _watchlists_col = None
+        _nextwatch_col = None
         return False
 
     try:
@@ -162,12 +164,14 @@ async def init_mongo() -> bool:
         _users_col = col
         _groups_col = db["groups"]
         _watchlists_col = db["watchlists"]
+        _nextwatch_col = db["nextwatch"]
         try:
             est_count = await col.estimated_document_count()
         except Exception:
             est_count = 0
         await _restore_groups_from_mongo()
         await _restore_watchlists_from_mongo()
+        await _restore_nextwatch_from_mongo()
         try:
             grp_count = await _groups_col.estimated_document_count()
         except Exception:
@@ -191,6 +195,7 @@ async def init_mongo() -> bool:
         _users_col = None
         _groups_col = None
         _watchlists_col = None
+        _nextwatch_col = None
         return False
 
 
@@ -380,7 +385,7 @@ async def get_mongo_user_ids() -> set[int]:
 
 
 async def close_mongo() -> None:
-    global _client, _db, _users_col, _groups_col, _watchlists_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col
     if _client is not None:
         try:
             _client.close()
@@ -391,6 +396,7 @@ async def close_mongo() -> None:
     _users_col = None
     _groups_col = None
     _watchlists_col = None
+    _nextwatch_col = None
 
 
 async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
@@ -498,6 +504,25 @@ async def init_db() -> None:
                 lb_url TEXT,
                 stars INTEGER NOT NULL,
                 rated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, movie_key)
+            )
+            """
+        )
+
+        # User personal Next Watch / Watch Later queue (synced permanently to MongoDB nextwatch)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS nextwatch (
+                user_id INTEGER NOT NULL,
+                movie_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                year TEXT,
+                genre TEXT,
+                plot TEXT,
+                poster TEXT,
+                imdb_id TEXT,
+                lb_url TEXT,
+                added_at INTEGER NOT NULL,
                 PRIMARY KEY (user_id, movie_key)
             )
             """
@@ -986,4 +1011,148 @@ async def get_user_watchlist(user_id: int) -> list[dict]:
                 return docs
         except Exception as exc:
             logger.debug("Fetch watchlist from Mongo skipped: %s", exc)
+    return []
+
+
+async def _restore_nextwatch_from_mongo() -> None:
+    """Restore users' Watch Later (/nextwatch) queues from MongoDB on startup."""
+    if _nextwatch_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _nextwatch_col.find({}):
+            uid = doc.get("user_id")
+            mkey = doc.get("movie_key")
+            title = doc.get("title")
+            if not uid or not mkey or not title:
+                continue
+            rows.append(
+                (
+                    int(uid),
+                    str(mkey),
+                    str(title),
+                    str(doc.get("year") or "N/A"),
+                    str(doc.get("genre") or "Film"),
+                    str(doc.get("plot") or ""),
+                    str(doc.get("poster") or ""),
+                    str(doc.get("imdb_id") or ""),
+                    str(doc.get("lb_url") or ""),
+                    int(doc.get("added_at") or int(time.time())),
+                )
+            )
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    """
+                    INSERT OR REPLACE INTO nextwatch (
+                        user_id, movie_key, title, year, genre, plot, poster,
+                        imdb_id, lb_url, added_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Restore nextwatch from Mongo skipped: %s", exc)
+
+
+async def is_in_nextwatch(user_id: int, movie_key: str) -> bool:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute(
+            "SELECT 1 FROM nextwatch WHERE user_id = ? AND movie_key = ?",
+            (int(user_id), str(movie_key)),
+        )
+        return (await cur.fetchone()) is not None
+
+
+async def toggle_nextwatch_entry(user_id: int, movie: dict) -> tuple[bool, int]:
+    """Toggle a movie inside the user's Watch Later (/nextwatch) list. Returns (is_saved_now, total_count)."""
+    movie_key = str(movie.get("movie_key") or "").strip()
+    if not movie_key:
+        movie_key = await cache_movie(movie)
+
+    already = await is_in_nextwatch(user_id, movie_key)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        if already:
+            await db.execute(
+                "DELETE FROM nextwatch WHERE user_id = ? AND movie_key = ?",
+                (int(user_id), movie_key),
+            )
+            saved_now = False
+        else:
+            now = int(time.time())
+            payload = {
+                "user_id": int(user_id),
+                "movie_key": movie_key,
+                "title": str(movie.get("title") or "Movie"),
+                "year": str(movie.get("year") or "N/A"),
+                "genre": str(movie.get("genre") or "Film"),
+                "plot": str(movie.get("plot") or ""),
+                "poster": str(movie.get("poster") or ""),
+                "imdb_id": str(movie.get("imdb_id") or ""),
+                "lb_url": str(movie.get("lb_url") or ""),
+                "added_at": now,
+            }
+            await db.execute(
+                """
+                INSERT OR REPLACE INTO nextwatch (
+                    user_id, movie_key, title, year, genre, plot, poster,
+                    imdb_id, lb_url, added_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload["user_id"],
+                    payload["movie_key"],
+                    payload["title"],
+                    payload["year"],
+                    payload["genre"],
+                    payload["plot"],
+                    payload["poster"],
+                    payload["imdb_id"],
+                    payload["lb_url"],
+                    payload["added_at"],
+                ),
+            )
+            saved_now = True
+        await db.commit()
+        cur = await db.execute("SELECT COUNT(*) FROM nextwatch WHERE user_id = ?", (int(user_id),))
+        row = await cur.fetchone()
+        total = int(row[0]) if row else 0
+
+    if _nextwatch_col is not None:
+        try:
+            if saved_now:
+                await _nextwatch_col.update_one(
+                    {"user_id": int(user_id), "movie_key": movie_key},
+                    {"$set": payload},
+                    upsert=True,
+                )
+            else:
+                await _nextwatch_col.delete_one({"user_id": int(user_id), "movie_key": movie_key})
+        except Exception as exc:
+            logger.debug("Sync nextwatch to Mongo skipped: %s", exc)
+
+    return saved_now, total
+
+
+async def get_user_nextwatch(user_id: int) -> list[dict]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM nextwatch WHERE user_id = ? ORDER BY added_at DESC",
+            (int(user_id),),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+    if rows:
+        return rows
+    if _nextwatch_col is not None:
+        try:
+            docs = []
+            async for doc in _nextwatch_col.find({"user_id": int(user_id)}).sort("added_at", -1):
+                doc.pop("_id", None)
+                docs.append(doc)
+            if docs:
+                return docs
+        except Exception as exc:
+            logger.debug("Fetch nextwatch from Mongo skipped: %s", exc)
     return []
