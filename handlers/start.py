@@ -6,6 +6,7 @@ from html import escape
 
 from aiogram import F, Router
 from aiogram.enums import ChatMemberStatus
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -247,10 +248,7 @@ async def send_leaderboard(target) -> None:
         ]
     )
     if isinstance(target, CallbackQuery):
-        if target.message.animation or target.message.photo:
-            await target.message.answer(text, reply_markup=kb)
-        else:
-            await target.message.edit_text(text, reply_markup=kb)
+        await _safe_edit(target, text, kb)
     else:
         await target.answer(text, reply_markup=kb)
 
@@ -369,6 +367,30 @@ async def cmd_help(message: Message) -> None:
     await message.answer(help_text(), reply_markup=back_keyboard(show_settings=True))
 
 
+async def _safe_edit(call: CallbackQuery, text: str, kb) -> None:
+    if not call.message:
+        return
+    is_media = bool(call.message.animation or call.message.photo)
+    if is_media:
+        if len(text) > 1020:
+            await call.message.answer(text=text, reply_markup=kb)
+            return
+        try:
+            await call.message.edit_caption(caption=text, reply_markup=kb)
+            return
+        except TelegramBadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+            await call.message.answer(text=text, reply_markup=kb)
+            return
+    try:
+        await call.message.edit_text(text=text, reply_markup=kb)
+    except TelegramBadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return
+        await call.message.answer(text=text, reply_markup=kb)
+
+
 @router.callback_query(F.data == "menu:home")
 async def cb_home(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
@@ -376,10 +398,7 @@ async def cb_home(call: CallbackQuery, state: FSMContext) -> None:
     username = BOT_USERNAME or me.username or ""
     kb = start_keyboard(username)
     caption = await _get_user_welcome_caption(call.from_user)
-    if call.message.animation or call.message.photo:
-        await call.message.edit_caption(caption=caption, reply_markup=kb)
-    else:
-        await call.message.edit_text(text=caption, reply_markup=kb)
+    await _safe_edit(call, caption, kb)
     await call.answer()
 
 
@@ -388,10 +407,7 @@ async def cb_help(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     text = help_text()
     kb = back_keyboard(show_settings=True)
-    if call.message.animation or call.message.photo:
-        await call.message.edit_caption(caption=text, reply_markup=kb)
-    else:
-        await call.message.edit_text(text=text, reply_markup=kb)
+    await _safe_edit(call, text, kb)
     await call.answer()
 
 
@@ -401,10 +417,7 @@ async def cb_favourites(call: CallbackQuery, state: FSMContext) -> None:
     is_own = bool(OWNER_ID and call.from_user and call.from_user.id == OWNER_ID)
     text = favourites_text()
     kb = favourites_keyboard(is_owner=is_own)
-    if call.message.animation or call.message.photo:
-        await call.message.edit_caption(caption=text, reply_markup=kb)
-    else:
-        await call.message.edit_text(text=text, reply_markup=kb)
+    await _safe_edit(call, text, kb)
     await call.answer()
 
 
@@ -413,10 +426,7 @@ async def cb_about(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     text = about_text()
     kb = about_keyboard()
-    if call.message.animation or call.message.photo:
-        await call.message.edit_caption(caption=text, reply_markup=kb)
-    else:
-        await call.message.edit_text(text=text, reply_markup=kb)
+    await _safe_edit(call, text, kb)
     await call.answer()
 
 
@@ -462,10 +472,7 @@ async def cb_hub_mood(call: CallbackQuery, state: FSMContext) -> None:
         f"{DIVIDER}\n"
         f"<blockquote>{fmt('Pick your vibe right now and get a hand-picked cinema gem with 4★ rating & Watch Later!')}</blockquote>"
     )
-    if call.message.animation or call.message.photo:
-        await call.message.edit_caption(caption=text, reply_markup=mood_keyboard())
-    else:
-        await call.message.edit_text(text=text, reply_markup=mood_keyboard())
+    await _safe_edit(call, text, mood_keyboard())
     await call.answer()
 
 
