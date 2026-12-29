@@ -630,9 +630,27 @@ async def init_db() -> None:
                 platform TEXT DEFAULT '',
                 release_date TEXT DEFAULT '',
                 url TEXT DEFAULT '',
+                poster TEXT DEFAULT '',
+                overview TEXT DEFAULT '',
+                imdb_id TEXT DEFAULT '',
+                lb_url TEXT DEFAULT '',
+                year TEXT DEFAULT '',
+                rating TEXT DEFAULT '',
                 posted_at INTEGER NOT NULL
             )
             """
+        )
+        await _ensure_columns(
+            db,
+            "posted_updates",
+            {
+                "poster": "TEXT DEFAULT ''",
+                "overview": "TEXT DEFAULT ''",
+                "imdb_id": "TEXT DEFAULT ''",
+                "lb_url": "TEXT DEFAULT ''",
+                "year": "TEXT DEFAULT ''",
+                "rating": "TEXT DEFAULT ''",
+            },
         )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_posted_updates_at ON posted_updates(posted_at)"
@@ -1418,14 +1436,20 @@ async def _restore_posted_updates_from_mongo() -> None:
                 str(doc.get("platform") or ""),
                 str(doc.get("release_date") or ""),
                 str(doc.get("url") or ""),
+                str(doc.get("poster") or ""),
+                str(doc.get("overview") or ""),
+                str(doc.get("imdb_id") or ""),
+                str(doc.get("lb_url") or ""),
+                str(doc.get("year") or ""),
+                str(doc.get("rating") or ""),
                 int(doc.get("posted_at") or 0),
             ))
         if rows:
             async with aiosqlite.connect(DATABASE_PATH) as db:
                 await db.executemany(
                     "INSERT OR IGNORE INTO posted_updates "
-                    "(update_key, category, title, platform, release_date, url, posted_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "(update_key, category, title, platform, release_date, url, poster, overview, imdb_id, lb_url, year, rating, posted_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     rows,
                 )
                 await db.commit()
@@ -1482,14 +1506,39 @@ async def mark_update_posted(
     platform: str = "",
     release_date: str = "",
     url: str = "",
+    poster: str = "",
+    overview: str = "",
+    imdb_id: str = "",
+    lb_url: str = "",
+    year: str = "",
+    rating: str = "",
 ) -> None:
     now = int(time.time())
+    r_str = "" if rating is None else str(rating)
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
-            "INSERT OR IGNORE INTO posted_updates "
-            "(update_key, category, title, platform, release_date, url, posted_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (update_key, category, title[:200], platform[:80], release_date[:80], url[:500], now),
+            "INSERT INTO posted_updates "
+            "(update_key, category, title, platform, release_date, url, poster, overview, imdb_id, lb_url, year, rating, posted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(update_key) DO UPDATE SET "
+            "title=excluded.title, platform=excluded.platform, release_date=excluded.release_date, "
+            "url=excluded.url, poster=excluded.poster, overview=excluded.overview, "
+            "imdb_id=excluded.imdb_id, lb_url=excluded.lb_url, year=excluded.year, rating=excluded.rating",
+            (
+                update_key,
+                category,
+                title[:200],
+                platform[:80],
+                release_date[:80],
+                url[:500],
+                poster[:500],
+                overview[:900],
+                imdb_id[:40],
+                lb_url[:300],
+                year[:16],
+                r_str[:16],
+                now,
+            ),
         )
         await db.commit()
     if _posted_updates_col is not None:
@@ -1504,6 +1553,12 @@ async def mark_update_posted(
                         "platform": platform[:80],
                         "release_date": release_date[:80],
                         "url": url[:500],
+                        "poster": poster[:500],
+                        "overview": overview[:900],
+                        "imdb_id": imdb_id[:40],
+                        "lb_url": lb_url[:300],
+                        "year": year[:16],
+                        "rating": r_str[:16],
                         "posted_at": now,
                     }
                 },
@@ -1511,6 +1566,27 @@ async def mark_update_posted(
             )
         except Exception as exc:
             logger.debug("Mongo posted_updates sync skip: %s", exc)
+
+
+async def get_posted_update(update_key: str) -> dict | None:
+    uk = (update_key or "").strip()
+    if not uk:
+        return None
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM posted_updates WHERE update_key=?", (uk,))
+        row = await cur.fetchone()
+    if row is not None:
+        return dict(row)
+    if _posted_updates_col is not None:
+        try:
+            doc = await _posted_updates_col.find_one({"update_key": uk})
+            if doc:
+                doc.pop("_id", None)
+                return dict(doc)
+        except Exception:
+            pass
+    return None
 
 
 async def get_recent_posted_updates(limit: int = 12, since_ts: int = 0) -> list[dict]:
