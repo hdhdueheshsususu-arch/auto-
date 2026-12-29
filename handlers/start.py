@@ -330,12 +330,60 @@ async def send_welcome(message: Message) -> None:
     await message.answer(caption, reply_markup=kb)
 
 
+_ACTIVE_BG_TASKS: set[asyncio.Task] = set()
+
+
+def _spawn_bg_task(coro) -> None:
+    task = asyncio.create_task(coro)
+    _ACTIVE_BG_TASKS.add(task)
+    task.add_done_callback(_ACTIVE_BG_TASKS.discard)
+
+
+async def _on_channel_connected(bot, chat_id: int, username: str | None, title: str) -> None:
+    from database.db import set_bot_setting
+    from utils.releases import post_new_updates_to_channel
+    save_val = f"@{username}" if username else str(chat_id)
+    await set_bot_setting("updates_channel_id", save_val)
+    await set_bot_setting("autopost_enabled", "1")
+    count, msg = await post_new_updates_to_channel(bot, force=True, max_posts=4)
+    if OWNER_ID:
+        try:
+            await bot.send_message(
+                OWNER_ID,
+                f"✅ <b>{fmt('CHANNEL AUTO-CONNECTED')}</b>\n"
+                f"Channel: <b>{escape(title)}</b> (<code>{escape(save_val)}</code>)\n"
+                f"Auto-Post: <b>ON</b> (every 15 min · OTT, Upcoming, Trailers, News & Monthly Roundup)\n"
+                f"Initial batch: <i>{escape(msg)}</i>",
+            )
+        except Exception:
+            pass
+
+
 @router.my_chat_member()
 async def on_bot_membership_change(event: ChatMemberUpdated) -> None:
-    """Auto-register groups when the bot is added so they appear in DM Select Your Group."""
+    """Auto-register groups AND auto-connect channels when the bot is made Admin."""
+    new_status = event.new_chat_member.status
+    if event.chat.type == "channel":
+        from database.db import get_bot_setting, set_bot_setting
+        if new_status == ChatMemberStatus.ADMINISTRATOR:
+            _spawn_bg_task(
+                _on_channel_connected(
+                    event.bot,
+                    event.chat.id,
+                    getattr(event.chat, "username", None),
+                    event.chat.title or "Channel",
+                )
+            )
+        elif new_status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
+            cur = (await get_bot_setting("updates_channel_id", "")).strip()
+            ch_uname = f"@{event.chat.username}" if getattr(event.chat, "username", None) else ""
+            if cur and cur in (str(event.chat.id), ch_uname):
+                await set_bot_setting("updates_channel_id", "")
+                await set_bot_setting("autopost_enabled", "0")
+        return
+
     if event.chat.type not in ("group", "supergroup"):
         return
-    new_status = event.new_chat_member.status
     if new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR):
         await ensure_group(event.chat.id, event.chat.title or "Group")
     elif new_status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
@@ -508,3 +556,13 @@ async def cb_hub_board(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await call.answer()
     await send_leaderboard(call)
+
+
+@router.callback_query(F.data == "hub:ott")
+async def cb_hub_ott(call: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await call.answer("Fetching latest OTT releases...")
+    from utils.releases import fetch_live_release_updates, format_latest_ott_list
+    items = await fetch_live_release_updates(limit=10)
+    text, kb = format_latest_ott_list(items)
+    await _safe_edit(call, text, kb)
