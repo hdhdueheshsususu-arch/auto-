@@ -3,14 +3,16 @@ import logging
 import os
 import time
 
-from aiogram import Bot
+from aiogram import BaseMiddleware, Bot
+from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import BufferedInputFile, FSInputFile
+from aiogram.types import BufferedInputFile, FSInputFile, Message
 
 from config import (
     BANNER_FILE_ID,
     BANNER_PATH,
     BOT_USERNAME,
+    OWNER_ID,
     SCHEDULER_TICK_SECONDS,
     THANKS_BANNER_FILE_ID,
     THANKS_BANNER_PATH,
@@ -21,6 +23,8 @@ from database.db import (
     fetch_due_farewells,
     fetch_due_messages,
     get_all_groups,
+    get_group,
+    get_groups_cache_version,
     is_message_protected,
     protect_message,
     unprotect_message,
@@ -31,6 +35,153 @@ from utils.fonts import announcement_keyboard, announcement_text, thanks_farewel
 
 logger = logging.getLogger("versora.scheduler")
 _RUNTIME_WELCOME_FID: str = ""
+_PENDING_INSTANT_DELETES: set[tuple[int, int]] = set()
+_ACTIVE_DELETE_TASKS: set[asyncio.Task] = set()
+_GROUP_IDEL_CACHE: dict[int, tuple[bool, int, bool, float]] = {}
+_GROUP_IDEL_CACHE_VER: int = -1
+_ADMIN_STATUS_CACHE: dict[tuple[int, int], tuple[bool, float]] = {}
+
+_PROTECTED_GROUP_COMMANDS = (
+    "/settings",
+    "/instantdel",
+    "/autodelete",
+    "/2sdel",
+    "/owner",
+    "/panel",
+    "/autoclean",
+    "/announce",
+    "/setannouncement",
+    "/clearannounce",
+)
+
+
+def is_protected_admin_command(message: Message) -> bool:
+    txt = (message.text or "").strip().lower()
+    if not txt.startswith("/"):
+        return False
+    cmd = txt.split()[0].split("@")[0]
+    return cmd in _PROTECTED_GROUP_COMMANDS
+
+
+async def bot_can_delete_in_chat(bot: Bot, chat_id: int) -> bool:
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(chat_id, me.id)
+        if member.status == ChatMemberStatus.CREATOR:
+            return True
+        if member.status == ChatMemberStatus.ADMINISTRATOR:
+            return bool(getattr(member, "can_delete_messages", False))
+        return False
+    except Exception as exc:
+        logger.warning("Could not verify bot delete rights in %s: %s", chat_id, exc)
+        return False
+
+
+async def _delete_after_delay(bot: Bot, chat_id: int, message_id: int, delay_seconds: int) -> None:
+    key = (int(chat_id), int(message_id))
+    try:
+        await asyncio.sleep(max(1, int(delay_seconds or 2)))
+        if await is_message_protected(chat_id, message_id):
+            return
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=message_id)
+            logger.info("Instant deleted msg %s in %s after %ss", message_id, chat_id, delay_seconds)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=message_id)
+            except Exception as inner_exc:
+                logger.warning("Instant delete retry failed %s/%s: %s", chat_id, message_id, inner_exc)
+        except TelegramForbiddenError as exc:
+            logger.warning("Instant delete FORBIDDEN in %s/%s (make bot Admin with Delete Messages!): %s", chat_id, message_id, exc)
+        except TelegramBadRequest as exc:
+            if "not found" not in str(exc).lower():
+                logger.warning("Instant delete FAILED in %s/%s: %s", chat_id, message_id, exc)
+        except Exception as exc:
+            logger.warning("Instant delete error %s/%s: %s", chat_id, message_id, exc)
+    finally:
+        _PENDING_INSTANT_DELETES.discard(key)
+
+
+def schedule_instant_delete(bot: Bot, chat_id: int, message_id: int, delay_seconds: int = 2) -> None:
+    # Strictly group-only! Never auto-delete positive chat_id (bot DM chats).
+    if int(chat_id) > 0:
+        return
+    key = (int(chat_id), int(message_id))
+    if key in _PENDING_INSTANT_DELETES:
+        return
+    _PENDING_INSTANT_DELETES.add(key)
+    # Keep a strong reference to prevent Python 3.12 from garbage-collecting mid-sleep!
+    task = asyncio.create_task(_delete_after_delay(bot, chat_id, message_id, delay_seconds))
+    _ACTIVE_DELETE_TASKS.add(task)
+    task.add_done_callback(_ACTIVE_DELETE_TASKS.discard)
+
+
+async def _get_instant_delete_cfg(chat_id: int) -> tuple[bool, int, bool]:
+    global _GROUP_IDEL_CACHE_VER
+    now = time.monotonic()
+    ver = get_groups_cache_version()
+    if ver != _GROUP_IDEL_CACHE_VER:
+        _GROUP_IDEL_CACHE.clear()
+        _GROUP_IDEL_CACHE_VER = ver
+    cached = _GROUP_IDEL_CACHE.get(chat_id)
+    if cached and now < cached[3]:
+        return cached[0], cached[1], cached[2]
+    group = await get_group(chat_id)
+    enabled = bool(group and group.get("instant_delete_enabled"))
+    delay_sec = max(1, int((group or {}).get("instant_delete_seconds") or 2))
+    delete_all = bool(group and group.get("instant_delete_all"))
+    _GROUP_IDEL_CACHE[chat_id] = (enabled, delay_sec, delete_all, now + 3.0)
+    return enabled, delay_sec, delete_all
+
+
+async def _is_exempt_sender(bot: Bot, message: Message, delete_all: bool = False) -> bool:
+    chat_id = message.chat.id
+    user = message.from_user
+    if user and user.id == bot.id:
+        return True
+    # Always spare admin control commands so admins can never lock themselves out
+    if is_protected_admin_command(message):
+        return True
+    # When Scope = Everyone, delete even Admin/Owner non-command messages!
+    if delete_all:
+        return False
+    # Anonymous group admin posting as the group itself
+    if message.sender_chat and message.sender_chat.id == chat_id:
+        return True
+    if not user:
+        return False
+    if OWNER_ID and user.id == OWNER_ID:
+        return True
+    now = time.monotonic()
+    ck = (chat_id, user.id)
+    cached = _ADMIN_STATUS_CACHE.get(ck)
+    if cached and now < cached[1]:
+        return cached[0]
+    try:
+        member = await bot.get_chat_member(chat_id, user.id)
+        is_adm = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+    except Exception:
+        is_adm = False
+    _ADMIN_STATUS_CACHE[ck] = (is_adm, now + 30.0)
+    return is_adm
+
+
+class InstantDeleteMiddleware(BaseMiddleware):
+    """Deletes every member message in a group after 2s (configurable) when enabled."""
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message) and event.chat.type in ("group", "supergroup"):
+            bot = data.get("bot") or event.bot
+            if bot is not None:
+                try:
+                    enabled, delay_sec, delete_all = await _get_instant_delete_cfg(event.chat.id)
+                    if enabled and not await _is_exempt_sender(bot, event, delete_all=delete_all):
+                        if not await is_message_protected(event.chat.id, event.message_id):
+                            schedule_instant_delete(bot, event.chat.id, event.message_id, delay_sec)
+                except Exception as exc:
+                    logger.warning("InstantDeleteMiddleware skip: %s", exc)
+        return await handler(event, data)
 
 
 async def _run_auto_clean(bot: Bot) -> None:
