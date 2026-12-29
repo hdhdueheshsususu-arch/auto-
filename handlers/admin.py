@@ -14,6 +14,7 @@ from database.db import (
     get_all_user_ids,
     get_stats,
     import_user_ids_bulk,
+    init_mongo,
     list_mongo_collections,
     protect_message,
     track_message,
@@ -258,9 +259,16 @@ async def cmd_check_mongo(message: Message) -> None:
     if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
         return
     cols = await list_mongo_collections()
+    if not cols:
+        await message.answer("MongoDB disconnected — retrying connection...")
+        await init_mongo()
+        cols = await list_mongo_collections()
     s = await get_stats()
     if not cols:
-        await message.answer("No MongoDB collections found (or MongoDB not connected).")
+        await message.answer(
+            "No MongoDB collections found (or Atlas unreachable).\n"
+            "Check MongoDB Atlas: Cluster is Active (not Paused) & Network Access has 0.0.0.0/0."
+        )
         return
     lines = "\n".join(f"<b>◈</b>  <code>{c}</code>" for c in cols[:40])
     await message.answer(
