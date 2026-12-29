@@ -92,11 +92,7 @@ def help_text() -> str:
         f"/autoclean <code>on | off | 60</code> — {fmt('Delete old group noise')}\n"
         f"/setannouncement <code>text</code> — {fmt('Save recurring notice')}\n"
         f"/announce — {fmt('Broadcast right now')}\n"
-        f"/clearannounce — {fmt('Disable scheduled notice')}</blockquote>\n\n"
-        f"<blockquote><b>{fmt('Owner Tools')}</b>\n"
-        f"/owner — {fmt('Open Owner Control Panel')}\n"
-        f"/stats — {fmt('Active groups & queue count')}\n"
-        f"/fileid — {fmt('Reply to a GIF to grab its Telegram ID')}</blockquote>"
+        f"/clearannounce — {fmt('Disable scheduled notice')}</blockquote>"
     )
 
 
