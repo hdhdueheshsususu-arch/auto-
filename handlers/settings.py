@@ -128,8 +128,14 @@ async def _render_owner_panel(target) -> None:
     stats = await get_stats()
     ch = await get_active_updates_channel()
     ap = await is_autopost_enabled()
-    text = owner_panel_text(groups, stats, updates_channel=ch, autopost_enabled=ap)
-    kb = owner_panel_keyboard(groups, autopost_enabled=ap)
+    try:
+        text = owner_panel_text(groups, stats, updates_channel=ch, autopost_enabled=ap)
+    except TypeError:
+        text = owner_panel_text(groups, stats)
+    try:
+        kb = owner_panel_keyboard(groups, autopost_enabled=ap)
+    except TypeError:
+        kb = owner_panel_keyboard(groups)
     if isinstance(target, CallbackQuery):
         await _edit_or_send(target, text, kb)
     else:
