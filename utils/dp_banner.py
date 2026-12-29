@@ -909,3 +909,172 @@ def build_nextwatch_gif(
         optimize=True,
     )
     return buf.getvalue()
+
+
+def build_profile_card_gif(
+    full_name: str,
+    user_id: int,
+    dp_bytes: bytes | None = None,
+    username: str | None = None,
+    stats: dict | None = None,
+) -> bytes:
+    """Ultra-luxury HD 960x540 animated Cinema Passport card with rotating user DP, rank & Versora Identity DP."""
+    W, H = 960, 540
+    DP_SIZE = 228
+    DP_CX, DP_CY = 226, 266
+    FRAMES = 28
+
+    if dp_bytes:
+        try:
+            raw_img = Image.open(io.BytesIO(dp_bytes))
+            base_dp = _circle_crop(raw_img, DP_SIZE)
+        except Exception:
+            base_dp = _make_monogram_avatar(full_name, DP_SIZE)
+    else:
+        base_dp = _make_monogram_avatar(full_name, DP_SIZE)
+
+    brand_badge = _load_brand_dp(38)
+    st = stats or {}
+    watched = int(st.get("watched") or 0)
+    queued = int(st.get("queued") or 0)
+    avg_stars = float(st.get("avg_stars") or 0.0)
+    rank_label = str(st.get("rank") or "New Member").upper()
+    fav_title = str(st.get("fav_title") or "").strip()
+    fav_year = str(st.get("fav_year") or "").strip()
+    fav_stars = int(st.get("fav_stars") or 0)
+
+    clean_name = (full_name.strip() or "Cinephile")[:20]
+    name_size = 46 if len(clean_name) <= 13 else 36
+    kicker_font = _load_font(17, bold=True)
+    name_font = _load_font(name_size, bold=True)
+    rank_font = _load_font(16, bold=True)
+    stat_num_font = _load_font(30, bold=True)
+    stat_lbl_font = _load_font(13, bold=True)
+    fav_font = _load_font(19, bold=True)
+    handle_font = _load_font(16, bold=False)
+    badge_font = _load_font(15, bold=True)
+
+    gold = (212, 175, 110, 255)
+    gold_light = (248, 229, 185, 255)
+    gold_dim = (212, 175, 110, 110)
+    ivory = (250, 246, 238, 255)
+    muted = (205, 198, 186, 225)
+
+    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY)
+    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aura)
+    halo_r = DP_SIZE // 2 + 54
+    ad.ellipse((DP_CX - halo_r, DP_CY - halo_r, DP_CX + halo_r, DP_CY + halo_r), fill=(212, 175, 110, 78))
+    aura = aura.filter(ImageFilter.GaussianBlur(30))
+
+    handle_text = f"@{username.lstrip('@')}  ·  ID {user_id}" if username else f"ID {user_id}"
+    frames: list[Image.Image] = []
+
+    for i in range(FRAMES):
+        t = i / FRAMES
+        angle = 360.0 * t
+        rad = math.radians(angle)
+
+        base = backdrop_rgb.convert("RGBA")
+        base = Image.alpha_composite(base, aura)
+
+        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        _draw_lux_frame(draw, W, H)
+
+        sweep_x = int(-260 + (W + 520) * ((t * 1.1) % 1.0))
+        draw.polygon(
+            [(sweep_x, 0), (sweep_x + 130, 0), (sweep_x - 140, H), (sweep_x - 270, H)],
+            fill=(248, 229, 185, 16),
+        )
+
+        for k in range(28):
+            px = int((k * 71 + i * 5) % (W - 70) + 35)
+            py = int(((k * 43) - i * 11) % (H - 70) + 35)
+            rr = 2 if k % 3 == 0 else 1
+            alpha = int(78 + 145 * abs(math.sin(rad + k * 0.85)))
+            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, alpha))
+
+        outer_r = DP_SIZE // 2 + 34
+        draw.ellipse((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), outline=(212, 175, 110, 62), width=2)
+        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle, end=angle + 120, fill=gold_light, width=6)
+        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle + 180, end=angle + 300, fill=gold, width=6)
+
+        mid_r = DP_SIZE // 2 + 19
+        draw.arc((DP_CX - mid_r, DP_CY - mid_r, DP_CX + mid_r, DP_CY + mid_r), start=-angle * 2, end=-angle * 2 + 215, fill=gold_dim, width=3)
+
+        for offset in (0.0, math.pi):
+            ox = DP_CX + math.cos(rad + offset) * outer_r
+            oy = DP_CY + math.sin(rad + offset) * outer_r
+            draw.ellipse((ox - 10, oy - 10, ox + 10, oy + 10), fill=(248, 229, 185, 82))
+            draw.ellipse((ox - 5, oy - 5, ox + 5, oy + 5), fill=gold_light)
+
+        disc_r = DP_SIZE // 2 + 6
+        draw.ellipse((DP_CX - disc_r, DP_CY - disc_r, DP_CX + disc_r, DP_CY + disc_r), fill=(15, 16, 22, 255), outline=gold, width=5)
+
+        frame = Image.alpha_composite(base, overlay)
+
+        dp_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        rotated_dp = base_dp.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False)
+        dp_layer.paste(rotated_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2))
+        frame = Image.alpha_composite(frame, dp_layer)
+
+        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        td = ImageDraw.Draw(top)
+        bezel_r = DP_SIZE // 2 + 2
+        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
+        td.line((392, 78, 392, H - 96), fill=(212, 175, 110, 88), width=2)
+
+        rx = 424
+        td.text((rx, 62), f"{BRAND_NAME.upper()}  ·  CINEMA PASSPORT", font=kicker_font, fill=gold)
+        td.line((rx, 92, W - 52, 92), fill=gold_dim, width=2)
+
+        td.text((rx, 108), clean_name, font=name_font, fill=ivory)
+        td.text((rx, 162), handle_text, font=handle_font, fill=muted)
+
+        # Gold Rank badge pill
+        rbb = td.textbbox((0, 0), rank_label, font=rank_font)
+        rw_px = (rbb[2] - rbb[0]) + 34
+        td.rounded_rectangle((rx, 194, rx + rw_px, 228), radius=17, fill=(212, 175, 110, 42), outline=gold_light, width=2)
+        td.text((rx + 17, 201), rank_label, font=rank_font, fill=gold_light)
+
+        # 3 live stat pills
+        py = 248
+        ph = 76
+        gap = 12
+        pw = 152
+        for idx_p, (val, lbl) in enumerate((
+            (str(watched), "WATCHED"),
+            (str(queued), "NEXT WATCH"),
+            (f"{avg_stars:.1f} / 4", "AVG RATING"),
+        )):
+            px1 = rx + idx_p * (pw + gap)
+            td.rounded_rectangle((px1, py, px1 + pw, py + ph), radius=12, fill=(20, 22, 30, 240), outline=(212, 175, 110, 160), width=2)
+            td.text((px1 + 16, py + 11), val, font=stat_num_font, fill=gold_light)
+            td.text((px1 + 16, py + 50), lbl, font=stat_lbl_font, fill=gold)
+
+        # Top Favorite Film strip
+        td.rounded_rectangle((rx, 344, W - 52, 418), radius=12, fill=(18, 20, 28, 232), outline=(212, 175, 110, 110), width=2)
+        td.text((rx + 18, 356), "TOP FAVORITE FILM", font=stat_lbl_font, fill=gold)
+        if fav_title:
+            yr_txt = f" ({fav_year})" if fav_year and fav_year != "N/A" else ""
+            star_txt = "  " + ("★" * max(1, min(4, fav_stars))) if fav_stars else ""
+            td.text((rx + 18, 380), f"{fav_title[:26]}{yr_txt}{star_txt}", font=fav_font, fill=ivory)
+        else:
+            td.text((rx + 18, 380), "Rate any film with /imdb or /letterboxd", font=_load_font(17, bold=False), fill=muted)
+
+        frame = Image.alpha_composite(frame, top)
+        frame = _draw_identity_watermark(frame, brand_badge, W - 52, H - 56, badge_font)
+        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
+
+    buf = io.BytesIO()
+    frames[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=75,
+        loop=0,
+        optimize=True,
+    )
+    return buf.getvalue()
