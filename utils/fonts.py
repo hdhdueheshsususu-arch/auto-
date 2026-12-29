@@ -291,7 +291,10 @@ def favourites_keyboard(is_owner: bool = False) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=f"🪪  {fmt('Cinema Card')}", callback_data="hub:card"),
         ],
         [
+            InlineKeyboardButton(text=f"🍿  {fmt('OTT Releases')}", callback_data="hub:ott"),
             InlineKeyboardButton(text=f"🏆  {fmt('Top Critics')}", callback_data="hub:board"),
+        ],
+        [
             InlineKeyboardButton(text=f"⚙  {fmt('Settings')}", callback_data="dm:groups"),
         ],
     ]
@@ -466,23 +469,33 @@ def settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
     )
 
 
-def owner_panel_text(groups: list[dict], stats: dict) -> str:
+def owner_panel_text(
+    groups: list[dict],
+    stats: dict,
+    updates_channel: str = "",
+    autopost_enabled: bool = False,
+) -> str:
     total_groups = len(groups)
     active_idel = sum(1 for g in groups if g.get("instant_delete_enabled"))
     mongo_status = "Connected" if stats.get("mongo_connected") else "Disconnected"
+    ch_label = escape(updates_channel) if updates_channel else "Not Set (/setchannel)"
+    ap_label = "ON" if autopost_enabled else "OFF"
     return (
         f"<b>👑 {fmt(f'{BRAND_NAME.upper()} OWNER PANEL')}</b>\n"
         f"{DIVIDER}\n"
         f"<b>◈</b>  {fmt('Total Members')}: <code>{stats.get('users', 0)}</code>\n"
         f"<b>◈</b>  {fmt('Connected Groups')}: <code>{total_groups}</code>\n"
         f"<b>◈</b>  {fmt('2s Member Delete ON')}: <code>{active_idel} / {total_groups}</code>\n"
+        f"<b>◈</b>  {fmt('Updates Channel')}: <code>{ch_label}</code> · <b>{ap_label}</b>\n"
         f"<b>◈</b>  {fmt('MongoDB')}: <b>{fmt(mongo_status)}</b>\n\n"
-        f"<blockquote>{fmt('Toggle 2-second auto delete for ALL groups or tap any group below to enable/disable it individually.')}\n"
+        f"<blockquote>{fmt('Toggle 2-second auto delete, manage automatic OTT / movie release posts, or tap any group below.')}\n"
         f"<i>{fmt('Admins, Bot Owner & protected broadcasts are never deleted.')}</i></blockquote>"
     )
 
 
-def owner_panel_keyboard(groups: list[dict]) -> InlineKeyboardMarkup:
+def owner_panel_keyboard(groups: list[dict], autopost_enabled: bool = False) -> InlineKeyboardMarkup:
+    ap_icon = "🟢" if autopost_enabled else "🔴"
+    ap_lbl = "ON" if autopost_enabled else "OFF"
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -493,9 +506,25 @@ def owner_panel_keyboard(groups: list[dict]) -> InlineKeyboardMarkup:
                 text=f"🚫  {fmt('All 2s Del')}: OFF",
                 callback_data="own:idel_all:0",
             ),
-        ]
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"{ap_icon}  {fmt('OTT Auto-Post')}: {ap_lbl}",
+                callback_data="own:autopost_toggle",
+            ),
+            InlineKeyboardButton(
+                text=f"📡  {fmt('Post Updates Now')}",
+                callback_data="own:ott_post_now",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"📅  {fmt('Monthly Roundup')}",
+                callback_data="own:ott_monthly",
+            ),
+        ],
     ]
-    for g in groups[:12]:
+    for g in groups[:10]:
         cid = g["chat_id"]
         title = (g.get("title") or f"Group {cid}")[:22]
         is_on = bool(g.get("instant_delete_enabled"))
