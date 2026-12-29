@@ -16,6 +16,7 @@ from database.db import (
     ensure_group,
     get_all_user_ids,
     get_cached_movie,
+    get_protected_message_ids,
     get_stats,
     get_user_movie_rating,
     get_user_nextwatch,
@@ -517,21 +518,71 @@ async def cmd_instant_delete(message: Message, command: CommandObject) -> None:
         return
     if not await _is_admin(message.bot, message.chat.id, message.from_user.id):
         return
+    from utils.scheduler import bot_can_delete_in_chat
+    can_del = await bot_can_delete_in_chat(message.bot, message.chat.id)
+    warn = "" if can_del else "\n\n⚠️ <b>Action Needed:</b> Make bot Admin and enable <b>Delete Messages</b>!"
     arg = (command.args or "").strip().lower()
     await ensure_group(message.chat.id, message.chat.title or "Group")
     if arg in ("on", "enable", "1"):
         await update_group_field(message.chat.id, "instant_delete_enabled", 1)
-        await message.answer(f"<b>⚡ {fmt('Member Auto Delete Enabled')}</b> · <code>2 sec</code>")
+        await message.answer(f"<b>⚡ {fmt('2s Auto Delete Enabled')}</b> · <code>2 sec</code>{warn}")
     elif arg in ("off", "disable", "0"):
         await update_group_field(message.chat.id, "instant_delete_enabled", 0)
-        await message.answer(f"<b>✓ {fmt('Member Auto Delete Disabled')}</b>")
+        await message.answer(f"<b>✓ {fmt('2s Auto Delete Disabled')}</b>")
+    elif arg in ("all", "everyone"):
+        await update_group_field(message.chat.id, "instant_delete_all", 1)
+        await update_group_field(message.chat.id, "instant_delete_enabled", 1)
+        await message.answer(f"<b>⚡ {fmt('2s Delete Scope: EVERYONE')}</b> (incl. Admin/Owner chat){warn}")
+    elif arg in ("members", "member"):
+        await update_group_field(message.chat.id, "instant_delete_all", 0)
+        await message.answer(f"<b>✓ {fmt('2s Delete Scope: MEMBERS ONLY')}</b>{warn}")
     elif arg.isdigit():
         sec = max(1, min(60, int(arg)))
         await update_group_field(message.chat.id, "instant_delete_seconds", sec)
         await update_group_field(message.chat.id, "instant_delete_enabled", 1)
-        await message.answer(f"<b>⚡ {fmt('Member Auto Delete Set To')}</b> <code>{sec} sec</code>")
+        await message.answer(f"<b>⚡ {fmt('2s Auto Delete Set To')}</b> <code>{sec} sec</code>{warn}")
     else:
-        await message.reply("Usage: <code>/instantdel on | off | 2</code>")
+        await message.reply("Usage: <code>/instantdel on | off | 2 | all | members</code>")
+
+
+@router.message(Command("clean", ignore_case=True))
+async def cmd_clean_dm(message: Message) -> None:
+    """Clean bot DM chat on demand — deletes all recent non-broadcast messages, keeps broadcasts safe."""
+    if message.chat.type != "private":
+        await message.reply("Use <code>/clean</code> in bot DM! For groups use <code>/autoclean</code> or <code>/instantdel</code>.")
+        return
+
+    chat_id = message.chat.id
+    protected_ids = await get_protected_message_ids(chat_id)
+    start_id = max(1, message.message_id - 199)
+    to_delete = [mid for mid in range(message.message_id, start_id - 1, -1) if mid not in protected_ids]
+
+    deleted_batches = 0
+    for i in range(0, len(to_delete), 100):
+        chunk = to_delete[i : i + 100]
+        try:
+            await message.bot.delete_messages(chat_id=chat_id, message_ids=chunk)
+            deleted_batches += 1
+        except Exception:
+            for mid in chunk:
+                try:
+                    await message.bot.delete_message(chat_id=chat_id, message_id=mid)
+                except Exception:
+                    pass
+
+    kept = len(protected_ids)
+    note = await message.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"<b>✨ {fmt('DM CHAT CLEANED')}</b>\n"
+            f"<i>{fmt('Protected broadcast messages kept safe')}: <b>{kept}</b></i>"
+        ),
+    )
+    await asyncio.sleep(3)
+    try:
+        await message.bot.delete_message(chat_id=chat_id, message_id=note.message_id)
+    except Exception:
+        pass
 
 
 @router.message(Command("fileid"))
@@ -695,20 +746,25 @@ async def cmd_import_users(message: Message, command: CommandObject) -> None:
 async def track_group_message(message: Message) -> None:
     group = await ensure_group(message.chat.id, message.chat.title or "Group")
     if group.get("instant_delete_enabled") and message.bot is not None:
-        is_anon_admin = bool(message.sender_chat and message.sender_chat.id == message.chat.id)
-        is_adm = is_anon_admin or (
-            message.from_user is not None
-            and await _is_admin(message.bot, message.chat.id, message.from_user.id)
-        )
-        if not is_adm:
-            from utils.scheduler import schedule_instant_delete
-            schedule_instant_delete(
-                message.bot,
-                message.chat.id,
-                message.message_id,
-                int(group.get("instant_delete_seconds") or 2),
+        from utils.scheduler import is_protected_admin_command, schedule_instant_delete
+        if not is_protected_admin_command(message):
+            delete_all = bool(group.get("instant_delete_all"))
+            is_anon_admin = bool(message.sender_chat and message.sender_chat.id == message.chat.id)
+            is_adm = (not delete_all) and (
+                is_anon_admin
+                or (
+                    message.from_user is not None
+                    and await _is_admin(message.bot, message.chat.id, message.from_user.id)
+                )
             )
-            return
+            if not is_adm:
+                schedule_instant_delete(
+                    message.bot,
+                    message.chat.id,
+                    message.message_id,
+                    int(group.get("instant_delete_seconds") or 2),
+                )
+                return
     if message.text and message.text.startswith("/"):
         return
     if group.get("clean_enabled"):
