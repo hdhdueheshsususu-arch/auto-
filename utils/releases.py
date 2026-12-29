@@ -1,0 +1,671 @@
+import asyncio
+import datetime
+import hashlib
+import logging
+import re
+import time
+import xml.etree.ElementTree as ET
+from html import escape, unescape
+from urllib.parse import quote
+
+import aiohttp
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from config import (
+    AUTO_POST_ENABLED,
+    AUTO_POST_INTERVAL_MINUTES,
+    BOT_USERNAME,
+    BRAND_NAME,
+    TMDB_API_KEY,
+    UPDATES_CHANNEL_ID,
+)
+from database.db import (
+    count_all_posted_updates,
+    get_bot_setting,
+    get_recent_posted_updates,
+    is_update_posted,
+    mark_update_posted,
+    set_bot_setting,
+)
+from utils.fonts import DIVIDER, fmt
+from utils.imdb import lookup_movie
+
+logger = logging.getLogger("versora.releases")
+
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+    "Accept": "application/rss+xml, application/xml, text/xml, application/json;q=0.9, */*;q=0.8",
+}
+
+RSS_FEEDS: list[tuple[str, str]] = [
+    (
+        "ott",
+        "https://news.google.com/rss/search?q=OTT+release+confirmed+OR+release+date+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "ott",
+        "https://news.google.com/rss/search?q=streaming+release+date+movie+Netflix+OR+Max+OR+Apple+TV+OR+Hulu+OR+Prime+Video&hl=en-US&gl=US&ceid=US:en",
+    ),
+    (
+        "upcoming",
+        "https://news.google.com/rss/search?q=movie+release+date+announced+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+OR+Korean&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "trailer",
+        "https://news.google.com/rss/search?q=official+trailer+OR+teaser+released+movie+2026+OR+2027&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "news",
+        "https://news.google.com/rss/search?q=new+movie+announced+OR+first+look+OR+box+office+Malayalam+OR+Tamil+OR+Hindi+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+]
+
+_OTT_PLATFORMS = [
+    ("JioHotstar", ("jiohotstar", "jio hotstar", "disney+ hotstar", "hotstar", "jiocinema", "jio cinema")),
+    ("Netflix", ("netflix",)),
+    ("Prime Video", ("prime video", "amazon prime", "amazon prime video")),
+    ("SonyLIV", ("sonyliv", "sony liv")),
+    ("ZEE5", ("zee5", "zee 5")),
+    ("Apple TV+", ("apple tv+", "apple tv plus", "apple tv")),
+    ("Max", ("hbo max", " max ")),
+    ("Hulu", ("hulu",)),
+    ("Aha", ("aha video", "aha")),
+    ("Sun NXT", ("sun nxt", "sunnxt")),
+    ("ManoramaMAX", ("manoramamax", "manorama max")),
+    ("Lionsgate Play", ("lionsgate play",)),
+    ("MUBI", ("mubi",)),
+    ("Peacock", ("peacock",)),
+    ("Paramount+", ("paramount+", "paramount plus")),
+]
+
+_DATE_PATTERNS = [
+    re.compile(
+        r"\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,?\s*20\d{2})?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*(?:,?\s*20\d{2})?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(this weekend|this friday|this week|next week|tomorrow|today|now streaming)\b", re.IGNORECASE),
+]
+
+_NOISE_TAIL = re.compile(
+    r"\s*(?:-|\||:|–|—)\s*(?:ott|netflix|prime|hotstar|jiohotstar|sonyliv|zee5|when|where|to watch|release date|announced|confirmed|streaming|box office|review|trailer).*$",
+    re.IGNORECASE,
+)
+
+
+def _detect_platforms(text: str) -> str:
+    low = f" {text.lower()} "
+    found: list[str] = []
+    for label, needles in _OTT_PLATFORMS:
+        if any(n in low for n in needles) and label not in found:
+            found.append(label)
+    return " / ".join(found[:3]) if found else ""
+
+
+def _extract_release_date(text: str) -> str:
+    for pat in _DATE_PATTERNS:
+        m = pat.search(text)
+        if m:
+            return m.group(1).strip().title()
+    return ""
+
+
+def _strip_source_suffix(title: str) -> str:
+    parts = re.split(r"\s+-\s+", title)
+    if len(parts) > 1 and len(parts[-1]) <= 40:
+        return " - ".join(parts[:-1]).strip()
+    return title.strip()
+
+
+def _extract_movie_query(headline: str) -> str:
+    clean = _strip_source_suffix(unescape(headline))
+    # Prefer single/double quoted movie titles (very common in OTT news!)
+    q_match = re.search(r"['\u2018\u2019\u201c\u201d\"]([A-Za-z0-9][A-Za-z0-9 :&'\-]{1,42})['\u2018\u2019\u201c\u201d\"]", clean)
+    if q_match:
+        cand = q_match.group(1).strip(" :-–—")
+        if len(cand) >= 2:
+            return cand
+    # Otherwise remove "OTT release date..." tails and generic prefixes
+    cand = re.sub(
+        r"^(?:confirmed|official|breaking|new|watch|check out|here is when|when and where to watch)[:\s\-]+",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    cand = _NOISE_TAIL.sub("", cand)
+    cand = re.sub(r"\s+(?:ott|movie|film|series|web series|season \d+).*$", "", cand, flags=re.IGNORECASE)
+    cand = cand.strip(" :,-–—|'")
+    if 2 <= len(cand) <= 45 and len(cand.split()) <= 7:
+        return cand
+    return ""
+
+
+def _make_update_key(category: str, unique_str: str) -> str:
+    norm = re.sub(r"\s+", " ", unique_str.lower()).strip()
+    return hashlib.sha1(f"{category}:{norm}".encode("utf-8")).hexdigest()[:24]
+
+
+async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int = 12) -> list[dict]:
+    items: list[dict] = []
+    seen_local: set[str] = set()
+    for category, url in RSS_FEEDS:
+        try:
+            async with session.get(url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                if resp.status != 200:
+                    continue
+                xml_bytes = await resp.read()
+        except Exception as exc:
+            logger.debug("RSS fetch skip (%s): %s", category, exc)
+            continue
+
+        try:
+            root = ET.fromstring(xml_bytes)
+        except ET.ParseError:
+            continue
+
+        count = 0
+        for item in root.findall(".//item"):
+            raw_title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            pub_date = (item.findtext("pubDate") or "").strip()
+            if not raw_title or not link:
+                continue
+            headline = _strip_source_suffix(unescape(raw_title))
+            platform = _detect_platforms(headline)
+            release_date = _extract_release_date(headline)
+            movie_query = _extract_movie_query(headline)
+            key = _make_update_key(category, movie_query or headline[:80])
+            if key in seen_local:
+                continue
+            seen_local.add(key)
+            resolved_cat = (
+                "ott"
+                if (category == "ott" or platform)
+                else category if category in ("trailer", "news", "upcoming") else "upcoming"
+            )
+            default_plat = (
+                "OTT"
+                if resolved_cat == "ott"
+                else "Trailer / Teaser"
+                if resolved_cat == "trailer"
+                else "Cinema News"
+                if resolved_cat == "news"
+                else "Theatres / TBA"
+            )
+            items.append({
+                "update_key": key,
+                "category": resolved_cat,
+                "headline": headline,
+                "title": movie_query or headline[:72],
+                "movie_query": movie_query,
+                "platform": platform or default_plat,
+                "release_date": release_date or (pub_date[:16] if pub_date else "TBA"),
+                "url": link,
+                "poster": "",
+                "overview": "",
+                "rating": None,
+                "imdb_id": "",
+                "lb_url": "",
+                "year": "",
+            })
+            count += 1
+            if count >= limit_per_feed:
+                break
+    return items
+
+
+async def _fetch_tmdb_providers(session: aiohttp.ClientSession, tmdb_id: int) -> str:
+    if not TMDB_API_KEY:
+        return ""
+    url = f"https://api.themoviedb.org/3/movie/{tmdb_id}/watch/providers?api_key={TMDB_API_KEY}"
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status != 200:
+                return ""
+            data = await resp.json()
+    except Exception:
+        return ""
+    results = data.get("results") or {}
+    names: list[str] = []
+    for region in ("IN", "US"):
+        flat = (results.get(region) or {}).get("flatrate") or []
+        for p in flat:
+            pname = str(p.get("provider_name") or "").strip()
+            if pname and pname not in names:
+                names.append(pname)
+        if names:
+            break
+    return " / ".join(names[:3])
+
+
+async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
+    if not TMDB_API_KEY:
+        return []
+    today = datetime.date.today()
+    month_start = today.replace(day=1).isoformat()
+    next_month = (today + datetime.timedelta(days=45)).isoformat()
+    endpoints = [
+        (
+            "ott",
+            f"https://api.themoviedb.org/3/discover/movie?api_key={TMDB_API_KEY}"
+            f"&sort_by=popularity.desc&with_watch_monetization_types=flatrate"
+            f"&primary_release_date.gte={month_start}&primary_release_date.lte={today.isoformat()}",
+        ),
+        (
+            "upcoming",
+            f"https://api.themoviedb.org/3/movie/upcoming?api_key={TMDB_API_KEY}&page=1",
+        ),
+        (
+            "upcoming",
+            f"https://api.themoviedb.org/3/discover/movie?api_key={TMDB_API_KEY}"
+            f"&sort_by=popularity.desc&primary_release_date.gte={today.isoformat()}"
+            f"&primary_release_date.lte={next_month}",
+        ),
+    ]
+    out: list[dict] = []
+    seen_ids: set[int] = set()
+    for category, url in endpoints:
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    continue
+                data = await resp.json()
+        except Exception:
+            continue
+        for m in (data.get("results") or [])[:8]:
+            tid = m.get("id")
+            if not tid or tid in seen_ids:
+                continue
+            seen_ids.add(int(tid))
+            title = str(m.get("title") or "").strip()
+            if not title:
+                continue
+            rel = str(m.get("release_date") or "").strip()
+            year = rel[:4] if len(rel) >= 4 else ""
+            poster_path = m.get("poster_path") or ""
+            poster = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else ""
+            platform = await _fetch_tmdb_providers(session, int(tid)) if category == "ott" else "Theatres"
+            out.append({
+                "update_key": _make_update_key(category, f"tmdb_{tid}"),
+                "category": category,
+                "headline": f"{title} ({year})" if year else title,
+                "title": title,
+                "movie_query": f"{title} {year}".strip(),
+                "platform": platform or ("OTT Streaming" if category == "ott" else "Theatres"),
+                "release_date": rel or "TBA",
+                "url": f"https://www.themoviedb.org/movie/{tid}",
+                "poster": poster,
+                "overview": str(m.get("overview") or "").strip(),
+                "rating": round(float(m.get("vote_average") or 0), 1) or None,
+                "imdb_id": "",
+                "lb_url": f"https://letterboxd.com/tmdb/{tid}/",
+                "year": year,
+            })
+    return out
+
+
+async def fetch_live_release_updates(limit: int = 24) -> list[dict]:
+    async with aiohttp.ClientSession() as session:
+        tmdb_items = await _fetch_tmdb_updates(session)
+        rss_items = await _fetch_rss_updates(session, limit_per_feed=10)
+    combined = tmdb_items + rss_items
+    seen: set[str] = set()
+    unique: list[dict] = []
+    for item in combined:
+        uk = item["update_key"]
+        if uk in seen:
+            continue
+        seen.add(uk)
+        unique.append(item)
+        if len(unique) >= limit:
+            break
+    return unique
+
+
+async def _enrich_with_imdb(item: dict) -> dict:
+    enriched = dict(item)
+    query = (enriched.get("movie_query") or "").strip()
+    if query:
+        try:
+            movie = await lookup_movie(query)
+        except Exception:
+            movie = None
+        if movie:
+            enriched["title"] = str(movie.get("title") or enriched["title"])
+            if movie.get("year") and str(movie.get("year")) != "N/A":
+                enriched["year"] = str(movie.get("year"))
+            if movie.get("poster") and not enriched.get("poster"):
+                enriched["poster"] = str(movie.get("poster"))
+            if movie.get("rating"):
+                enriched["rating"] = movie.get("rating")
+            if movie.get("imdb_id"):
+                enriched["imdb_id"] = str(movie.get("imdb_id"))
+            if movie.get("lb_url"):
+                enriched["lb_url"] = str(movie.get("lb_url"))
+            if movie.get("plot") and not enriched.get("overview"):
+                enriched["overview"] = str(movie.get("plot"))
+    if not enriched.get("lb_url"):
+        enriched["lb_url"] = f"https://letterboxd.com/search/{quote(enriched['title'])}/"
+    return enriched
+
+
+def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup]:
+    cat = str(item.get("category") or "ott")
+    header_map = {
+        "ott": f"<b>🍿 {fmt('OTT RELEASES')}</b>",
+        "upcoming": f"<b>📅 {fmt('UPCOMING RELEASE')}</b>",
+        "trailer": f"<b>🎞 {fmt('TRAILER / TEASER')}</b>",
+        "news": f"<b>🔥 {fmt('MOVIE UPDATE')}</b>",
+    }
+    header = header_map.get(cat, f"<b>🎬 {fmt('MOVIE UPDATE')}</b>")
+    title = escape(str(item.get("title") or "Movie Update"))
+    year = escape(str(item.get("year") or ""))
+    title_line = f"<b>{title}</b> ({year})" if year else f"<b>{title}</b>"
+    platform = escape(str(item.get("platform") or "TBA"))
+    rel_date = escape(str(item.get("release_date") or "TBA"))
+    rating_val = item.get("rating")
+    imdb_line = f"<b>{rating_val} / 10</b>" if rating_val else f"<i>{fmt('Check IMDb')}</i>"
+
+    raw_note = (item.get("overview") or item.get("headline") or "").strip()
+    if len(raw_note) > 260:
+        raw_note = raw_note[:257].rsplit(" ", 1)[0] + "…"
+    note_block = f"\n<blockquote>{escape(raw_note)}</blockquote>" if raw_note else ""
+
+    caption = (
+        f"{header}\n"
+        f"{DIVIDER}\n"
+        f"{title_line}\n\n"
+        f"<b>◈</b>  {fmt('Platform')}: <b>{platform}</b>\n"
+        f"<b>◈</b>  {fmt('Release Date')}: <b>{rel_date}</b>\n"
+        f"<b>◈</b>  {fmt('IMDb')}: {imdb_line}\n"
+        f"<b>◈</b>  {fmt('Letterboxd')}: <b>{fmt('Ready Below')}</b>"
+        f"{note_block}\n\n"
+        f"<i>— {escape(BRAND_NAME)} · @{escape(BOT_USERNAME or 'multivoxbot')}</i>"
+    )[:1020]
+
+    imdb_id = str(item.get("imdb_id") or "")
+    imdb_url = (
+        f"https://www.imdb.com/title/{imdb_id}/"
+        if imdb_id.startswith("tt")
+        else f"https://www.imdb.com/find/?q={quote(str(item.get('title') or ''))}"
+    )
+    lb_url = str(item.get("lb_url") or f"https://letterboxd.com/search/{quote(str(item.get('title') or ''))}/")
+    row1 = [
+        InlineKeyboardButton(text="⭐  IMDb", url=imdb_url),
+        InlineKeyboardButton(text="🟢  Letterboxd", url=lb_url),
+    ]
+    row2: list[InlineKeyboardButton] = []
+    src_url = str(item.get("url") or "")
+    if src_url.startswith("http"):
+        row2.append(InlineKeyboardButton(text=f"📰  {fmt('Source')}", url=src_url))
+    bot_uname = (BOT_USERNAME or "multivoxbot").lstrip("@")
+    row2.append(InlineKeyboardButton(text=f"🤖  {fmt('Open Bot')}", url=f"https://t.me/{bot_uname}?start=start"))
+    return caption, InlineKeyboardMarkup(inline_keyboard=[row1, row2])
+
+
+def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
+    month_lbl = datetime.date.today().strftime("%B %Y")
+    if not items:
+        text = (
+            f"<b>🍿 {fmt('OTT RELEASES')} · {fmt(month_lbl.upper())}</b>\n"
+            f"{DIVIDER}\n"
+            f"<blockquote>{fmt('Could not fetch live updates right now. Please try again in a moment!')}</blockquote>"
+        )
+    else:
+        lines: list[str] = []
+        for idx, it in enumerate(items[:8], start=1):
+            t = escape(str(it.get("title") or "Movie")[:44])
+            plat = escape(str(it.get("platform") or "OTT"))
+            dt = escape(str(it.get("release_date") or "TBA"))
+            badge_map = {"ott": "🍿", "trailer": "🎞", "news": "🔥", "upcoming": "📅"}
+            badge = badge_map.get(str(it.get("category") or "upcoming"), "🎬")
+            lines.append(f"{idx}. {badge} <b>{t}</b>\n    <i>{plat}</i> · <code>{dt}</code>")
+        body = "\n\n".join(lines)
+        text = (
+            f"<b>🍿 {fmt('OTT & NEW RELEASES')} · {fmt(month_lbl.upper())}</b>\n"
+            f"{DIVIDER}\n"
+            f"{body}\n\n"
+            f"<i>{fmt('Use /imdb or /letterboxd + movie name for full poster, 4★ rating & Watch Later!')}</i>"
+        )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"🎬  {fmt('Search Movie')}", callback_data="hub:search"),
+                InlineKeyboardButton(text=f"↻  {fmt('Refresh')}", callback_data="hub:ott"),
+            ],
+            [
+                InlineKeyboardButton(text=f"←  {fmt('Home')}", callback_data="menu:home"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+async def get_active_updates_channel() -> str:
+    stored = (await get_bot_setting("updates_channel_id", "")).strip()
+    return stored or UPDATES_CHANNEL_ID
+
+
+async def is_autopost_enabled() -> bool:
+    raw = (await get_bot_setting("autopost_enabled", "")).strip()
+    if raw == "":
+        return AUTO_POST_ENABLED
+    return raw == "1"
+
+
+def _normalize_chat_target(raw: str) -> int | str:
+    s = raw.strip()
+    if re.fullmatch(r"-?\d+", s):
+        return int(s)
+    if not s.startswith("@"):
+        return f"@{s}"
+    return s
+
+
+async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> None:
+    caption, kb = format_channel_update_caption(item)
+    poster = str(item.get("poster") or "").strip()
+    if poster.startswith("http"):
+        try:
+            await bot.send_photo(chat_id=target, photo=poster, caption=caption, reply_markup=kb)
+            return
+        except TelegramBadRequest:
+            pass
+    await bot.send_message(chat_id=target, text=caption, reply_markup=kb, disable_web_page_preview=False)
+
+
+async def post_new_updates_to_channel(
+    bot: Bot,
+    force: bool = False,
+    max_posts: int = 4,
+) -> tuple[int, str]:
+    channel = await get_active_updates_channel()
+    if not channel:
+        return 0, "No channel set. Make bot Admin in your channel or use /setchannel @yourchannel"
+
+    if not force:
+        if not await is_autopost_enabled():
+            return 0, "Auto-post is OFF"
+        now = int(time.time())
+        last_at = int((await get_bot_setting("last_autopost_at", "0")) or "0")
+        interval_sec = max(10, AUTO_POST_INTERVAL_MINUTES) * 60
+        if now - last_at < interval_sec:
+            return 0, "Interval not reached"
+
+    await set_bot_setting("last_autopost_at", str(int(time.time())))
+    target = _normalize_chat_target(channel)
+    was_empty = (await count_all_posted_updates()) == 0
+    items = await fetch_live_release_updates(limit=36)
+    if not items:
+        return 0, "No live release items fetched"
+
+    fresh: list[dict] = []
+    for it in items:
+        if not await is_update_posted(it["update_key"]):
+            fresh.append(it)
+
+    if not fresh:
+        return 0, "All caught up — no new releases"
+
+    posted = 0
+    to_post = fresh[:max_posts]
+    for it in to_post:
+        enriched = await _enrich_with_imdb(it)
+        try:
+            await _send_channel_item(bot, target, enriched)
+            await mark_update_posted(
+                enriched["update_key"],
+                enriched.get("category", "ott"),
+                enriched.get("title", ""),
+                enriched.get("platform", ""),
+                enriched.get("release_date", ""),
+                enriched.get("url", ""),
+            )
+            posted += 1
+            await asyncio.sleep(3)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            logger.warning("Channel post failed (%s): %s", channel, exc)
+            return posted, f"Channel error: {exc}"
+        except Exception as exc:
+            logger.warning("Channel post skip: %s", exc)
+
+    # On first-ever run, silently mark the rest of the initial backlog as seen to avoid spam bursts!
+    if was_empty and len(fresh) > max_posts:
+        for old_it in fresh[max_posts:]:
+            await mark_update_posted(
+                old_it["update_key"],
+                old_it.get("category", "ott"),
+                old_it.get("title", ""),
+                old_it.get("platform", ""),
+                old_it.get("release_date", ""),
+                old_it.get("url", ""),
+            )
+
+    return posted, f"Posted {posted} fresh update(s) to {channel}"
+
+
+async def post_monthly_roundup_to_channel(bot: Bot, force: bool = False) -> tuple[bool, str]:
+    channel = await get_active_updates_channel()
+    if not channel:
+        return False, "No channel set. Use /setchannel @yourchannel"
+
+    today = datetime.date.today()
+    ym = today.strftime("%Y-%m")
+    if not force:
+        if not await is_autopost_enabled():
+            return False, "Auto-post OFF"
+        last_ym = (await get_bot_setting("last_monthly_roundup", "")).strip()
+        if last_ym == ym:
+            return False, "Already posted this month"
+
+    month_start_ts = int(datetime.datetime(today.year, today.month, 1).timestamp())
+    recent = await get_recent_posted_updates(limit=40, since_ts=month_start_ts)
+    if not recent:
+        live = await fetch_live_release_updates(limit=12)
+        recent = live
+    if not recent:
+        return False, "No release data available for roundup"
+
+    ott_list = [r for r in recent if r.get("category") == "ott"]
+    up_list = [r for r in recent if r.get("category") != "ott"]
+    month_label = today.strftime("%B %Y").upper()
+
+    lines: list[str] = [
+        f"<b>📅 {fmt(f'{month_label} · MOVIE & OTT ROUNDUP')}</b>",
+        DIVIDER,
+        f"<blockquote><b>◈</b>  {fmt('Total Releases Tracked')}: <code>{len(recent)}</code>\n"
+        f"<b>◈</b>  {fmt('OTT Confirmed')}: <code>{len(ott_list)}</code>  ·  "
+        f"{fmt('Upcoming / Theatres')}: <code>{len(up_list)}</code></blockquote>",
+    ]
+    if ott_list:
+        lines.append(f"\n<b>🍿 {fmt('TOP OTT RELEASES')}</b>")
+        for r in ott_list[:8]:
+            t = escape(str(r.get("title") or "")[:40])
+            p = escape(str(r.get("platform") or "OTT"))
+            d = escape(str(r.get("release_date") or "TBA"))
+            lines.append(f"• <b>{t}</b> — <i>{p}</i> ({d})")
+    if up_list:
+        lines.append(f"\n<b>🎬 {fmt('UPCOMING / NEW RELEASES')}</b>")
+        for r in up_list[:6]:
+            t = escape(str(r.get("title") or "")[:40])
+            d = escape(str(r.get("release_date") or "TBA"))
+            lines.append(f"• <b>{t}</b> — <code>{d}</code>")
+
+    lines.append(f"\n<i>— {escape(BRAND_NAME)} · @{escape(BOT_USERNAME or 'multivoxbot')}</i>")
+    text = "\n".join(lines)[:4000]
+    bot_uname = (BOT_USERNAME or "multivoxbot").lstrip("@")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🤖  {fmt('Search Any Movie in Bot')}", url=f"https://t.me/{bot_uname}?start=start")]
+        ]
+    )
+    target = _normalize_chat_target(channel)
+    try:
+        await bot.send_message(chat_id=target, text=text, reply_markup=kb, disable_web_page_preview=True)
+        await set_bot_setting("last_monthly_roundup", ym)
+        return True, f"Monthly roundup posted to {channel}"
+    except Exception as exc:
+        logger.warning("Monthly roundup failed: %s", exc)
+        return False, f"Failed: {exc}"
+
+
+async def post_weekly_ott_digest_to_channel(bot: Bot, force: bool = False) -> tuple[bool, str]:
+    """Automatically posts a Friday OTT Release Digest every week."""
+    channel = await get_active_updates_channel()
+    if not channel:
+        return False, "No channel set"
+    today = datetime.date.today()
+    iso_year, iso_week, _ = today.isocalendar()
+    week_key = f"{iso_year}-W{iso_week:02d}"
+    if not force:
+        if not await is_autopost_enabled():
+            return False, "Auto-post OFF"
+        # Run automatically on Fridays (weekday == 4) once per ISO week
+        if today.weekday() != 4:
+            return False, "Not Friday"
+        if (await get_bot_setting("last_weekly_digest", "")).strip() == week_key:
+            return False, "Already posted this week"
+
+    since_ts = int((datetime.datetime.now() - datetime.timedelta(days=7)).timestamp())
+    recent = await get_recent_posted_updates(limit=25, since_ts=since_ts)
+    ott_items = [r for r in recent if r.get("category") == "ott"]
+    if not ott_items:
+        live = await fetch_live_release_updates(limit=20)
+        ott_items = [r for r in live if r.get("category") == "ott"]
+    if not ott_items:
+        return False, "No OTT items for weekly digest"
+
+    lines = [
+        f"<b>🍿 {fmt('FRIDAY OTT DIGEST')} · {fmt(today.strftime('%d %b %Y').upper())}</b>",
+        DIVIDER,
+    ]
+    for idx, r in enumerate(ott_items[:10], start=1):
+        t = escape(str(r.get("title") or "")[:44])
+        p = escape(str(r.get("platform") or "OTT"))
+        d = escape(str(r.get("release_date") or "TBA"))
+        lines.append(f"{idx}. <b>{t}</b>\n    <i>{p}</i> · <code>{d}</code>")
+    lines.append(f"\n<i>— {escape(BRAND_NAME)} · @{escape(BOT_USERNAME or 'multivoxbot')}</i>")
+    bot_uname = (BOT_USERNAME or "multivoxbot").lstrip("@")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🤖  {fmt('Search Any Movie in Bot')}", url=f"https://t.me/{bot_uname}?start=start")]
+        ]
+    )
+    target = _normalize_chat_target(channel)
+    try:
+        await bot.send_message(chat_id=target, text="\n".join(lines)[:4000], reply_markup=kb, disable_web_page_preview=True)
+        await set_bot_setting("last_weekly_digest", week_key)
+        return True, f"Weekly OTT digest posted to {channel}"
+    except Exception as exc:
+        logger.warning("Weekly OTT digest failed: %s", exc)
+        return False, f"Failed: {exc}"
