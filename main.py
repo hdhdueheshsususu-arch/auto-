@@ -13,7 +13,8 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN, BRAND_NAME
-from database.db import close_mongo, init_db
+import database.db as _db_mod
+from database.db import init_db
 from handlers import admin, settings, start
 from utils.scheduler import start_background_tasks
 
@@ -26,6 +27,11 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+
+    if not hasattr(_db_mod, "init_mongo"):
+        logging.warning(
+            "Old database/db.py detected! Replace database/db.py from the latest zip to load MongoDB old members."
+        )
 
     bot = Bot(
         token=BOT_TOKEN,
@@ -52,7 +58,9 @@ async def main() -> None:
         except asyncio.CancelledError:
             pass
         await bot.session.close()
-        await close_mongo()
+        close_mongo_fn = getattr(_db_mod, "close_mongo", None)
+        if close_mongo_fn is not None:
+            await close_mongo_fn()
 
 
 if __name__ == "__main__":

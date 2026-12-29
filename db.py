@@ -107,7 +107,11 @@ async def init_mongo() -> bool:
         _client = client
         _db = db
         _users_col = col
-        logger.info("MongoDB connected: db=%s collection=%s", db.name, col.name)
+        try:
+            est_count = await col.estimated_document_count()
+        except Exception:
+            est_count = 0
+        logger.info("MongoDB connected: db=%s collection=%s (%d members)", db.name, col.name, est_count)
         return True
     except Exception as exc:
         logger.warning("MongoDB connection failed (falling back to SQLite): %s", exc)
