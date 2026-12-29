@@ -85,10 +85,11 @@ def help_text() -> str:
         f"/imdb <code>movie</code> — {fmt('IMDb details + 4★ + Watch Later')}\n"
         f"/watchlist — {fmt('Animated DP card + starred movies')}\n"
         f"/nextwatch — {fmt('Animated DP card + Watch Later queue')}</blockquote>\n\n"
-        f"<blockquote><b>{fmt('Group Automation')}</b>\n"
-        f"/settings — {fmt('Open interactive control panel')}\n"
-        f"/instantdel <code>on | off | 2</code> — {fmt('Delete member messages in 2s')}\n"
-        f"/autoclean <code>on | off | 60</code> — {fmt('Delete old chat noise')}\n"
+        f"<blockquote><b>{fmt('DM & Group Controls')}</b>\n"
+        f"/clean — {fmt('Clean bot DM chat (broadcasts stay safe)')}\n"
+        f"/settings — {fmt('Open interactive group panel')}\n"
+        f"/instantdel <code>on | off | 2</code> — {fmt('Group-only 2s auto delete')}\n"
+        f"/autoclean <code>on | off | 60</code> — {fmt('Delete old group noise')}\n"
         f"/setannouncement <code>text</code> — {fmt('Save recurring notice')}\n"
         f"/announce — {fmt('Broadcast right now')}\n"
         f"/clearannounce — {fmt('Disable scheduled notice')}</blockquote>\n\n"
@@ -96,6 +97,30 @@ def help_text() -> str:
         f"/owner — {fmt('Open Owner Control Panel')}\n"
         f"/stats — {fmt('Active groups & queue count')}\n"
         f"/fileid — {fmt('Reply to a GIF to grab its Telegram ID')}</blockquote>"
+    )
+
+
+def favourites_text() -> str:
+    return (
+        f"<b>⭐ {fmt('UR FAVOURITE · ALL FEATURES')}</b>\n"
+        f"{DIVIDER}\n"
+        f"<blockquote>{fmt('Everything inside')} <b>{escape(BRAND_NAME)}</b> {fmt('in one place — search movies, rate 1–4★, track Next Watch, spin Tonight’s Pick & more.')}</blockquote>\n\n"
+        f"<i>{fmt('Choose an option below to explore.')}</i>"
+    )
+
+
+def about_text() -> str:
+    handle = f"@{(BOT_USERNAME or 'multivoxbot').lstrip('@')}"
+    return (
+        f"<b>ⓘ {fmt(f'ABOUT {BRAND_NAME.upper()}')}</b>\n"
+        f"{DIVIDER}\n"
+        f"<blockquote><b>{escape(BRAND_NAME)}</b> ({handle}) — {escape(BRAND_SUBTITLE)}\n\n"
+        f"<b>◈</b>  {fmt('Keyless IMDb & Letterboxd film cards')}\n"
+        f"<b>◈</b>  {fmt('4★ Watchlist & Next Watch animated DP cards')}\n"
+        f"<b>◈</b>  {fmt('Animated Cinema Passport, Ranks & Top Critics')}\n"
+        f"<b>◈</b>  {fmt('Group 2s Auto Delete & Auto-Replace Broadcasts')}\n"
+        f"<b>◈</b>  {fmt('DM /clean command (broadcasts always safe)')}</blockquote>\n\n"
+        f"<i>{fmt('Built for cinephiles & clean communities.')} · {handle}</i>"
     )
 
 
@@ -126,24 +151,32 @@ def announce_prompt_text(group_title: str) -> str:
     )
 
 
-def settings_text(group_title: str, settings: dict) -> str:
+def settings_text(group_title: str, settings: dict, bot_can_delete: bool | None = None) -> str:
     clean_state = "Enabled" if settings.get("clean_enabled") else "Disabled"
     ann_state = "Enabled" if settings.get("announce_enabled") else "Disabled"
     idel_state = "Enabled" if settings.get("instant_delete_enabled") else "Disabled"
     idel_sec = int(settings.get("instant_delete_seconds") or 2)
+    scope_lbl = "Everyone" if settings.get("instant_delete_all") else "Members Only"
     saved_preview = (settings.get("announce_text") or "").strip()
     saved_label = (saved_preview[:48] + "…") if len(saved_preview) > 48 else (saved_preview or "Default Surprise Banner")
+    if bot_can_delete is True:
+        perm_line = f"<b>◈</b>  {fmt('Delete Rights')}: <b>✅ {fmt('Ready')}</b>\n"
+    elif bot_can_delete is False:
+        perm_line = f"<b>◈</b>  {fmt('Delete Rights')}: <b>❌ {fmt('Missing — Make Bot Admin!')}</b>\n"
+    else:
+        perm_line = ""
     return (
         f"<b>⚙ {fmt(f'{BRAND_NAME.upper()} GROUP CONTROL')}</b>\n"
         f"{DIVIDER}\n"
         f"<blockquote>{fmt('Selected Group')}: <b>{escape(group_title)}</b>\n"
         f"{fmt('All changes apply directly to this group.')}</blockquote>\n\n"
-        f"<b>◈</b>  {fmt('Member Auto Delete')}: <b>{fmt(idel_state)}</b> · <code>{idel_sec} sec</code>\n"
+        f"<b>◈</b>  {fmt('2s Auto Delete')}: <b>{fmt(idel_state)}</b> · <code>{idel_sec}s</code> · <i>{fmt(scope_lbl)}</i>\n"
+        f"{perm_line}"
         f"<b>◈</b>  {fmt('Auto Clean')}: <b>{fmt(clean_state)}</b> · <code>{settings['clean_interval']} min</code>\n"
         f"<b>◈</b>  {fmt('Auto Announcement')}: <b>{fmt(ann_state)}</b> · <code>{settings['announce_interval']} min</code>\n"
         f"<b>◈</b>  {fmt('Broadcast Mode')}: <b>{fmt('Auto-Replace Old On New')}</b>\n"
         f"<b>◈</b>  {fmt('Saved Notice')}: <i>{escape(saved_label)}</i>\n\n"
-        f"<i>{fmt('Give bot Delete Messages admin right for 2s member delete.')}</i>"
+        f"<i>{fmt('Tip: Set Scope to Everyone to also test with Admin/Owner msgs.')}</i>"
     )
 
 
@@ -225,42 +258,12 @@ def start_keyboard(bot_username: str) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"🎬  {fmt('Search Movie')}",
-                    callback_data="hub:search",
-                ),
-                InlineKeyboardButton(
-                    text=f"🎲  {fmt('Tonight Pick')}",
-                    callback_data="hub:pick",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"⭐  {fmt('My Watchlist')}",
-                    callback_data="wl:open",
-                ),
-                InlineKeyboardButton(
-                    text=f"🕒  {fmt('Next Watch')}",
-                    callback_data="nw:open",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"🎭  {fmt('Mood Picker')}",
-                    callback_data="hub:mood",
-                ),
-                InlineKeyboardButton(
-                    text=f"🪪  {fmt('Cinema Card')}",
-                    callback_data="hub:card",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"🏆  {fmt('Top Critics')}",
-                    callback_data="hub:board",
-                ),
-                InlineKeyboardButton(
-                    text=f"＋  {fmt('Add To Group')}",
+                    text=f"＋  {fmt('Add Me')}",
                     url=add_url,
+                ),
+                InlineKeyboardButton(
+                    text=f"⭐  {fmt('Ur Favourite')}",
+                    callback_data="menu:fav",
                 ),
             ],
             [
@@ -269,10 +272,50 @@ def start_keyboard(bot_username: str) -> InlineKeyboardMarkup:
                     callback_data="menu:help",
                 ),
                 InlineKeyboardButton(
-                    text=f"⚙  {fmt('Settings')}",
-                    callback_data="dm:groups",
+                    text=f"ⓘ  {fmt('About')}",
+                    callback_data="menu:about",
                 ),
             ],
+        ]
+    )
+
+
+def favourites_keyboard(is_owner: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(text=f"🎬  {fmt('Search Movie')}", callback_data="hub:search"),
+            InlineKeyboardButton(text=f"🎲  {fmt('Tonight Pick')}", callback_data="hub:pick"),
+        ],
+        [
+            InlineKeyboardButton(text=f"⭐  {fmt('My Watchlist')}", callback_data="wl:open"),
+            InlineKeyboardButton(text=f"🕒  {fmt('Next Watch')}", callback_data="nw:open"),
+        ],
+        [
+            InlineKeyboardButton(text=f"🎭  {fmt('Mood Picker')}", callback_data="hub:mood"),
+            InlineKeyboardButton(text=f"🪪  {fmt('Cinema Card')}", callback_data="hub:card"),
+        ],
+        [
+            InlineKeyboardButton(text=f"🏆  {fmt('Top Critics')}", callback_data="hub:board"),
+            InlineKeyboardButton(text=f"⚙  {fmt('Settings')}", callback_data="dm:groups"),
+        ],
+    ]
+    if is_owner:
+        rows.append([
+            InlineKeyboardButton(text=f"👑  {fmt('Owner Panel')}", callback_data="own:panel"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text=f"←  {fmt('Back')}", callback_data="menu:home"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def about_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"⭐  {fmt('Ur Favourite')}", callback_data="menu:fav"),
+                InlineKeyboardButton(text=f"←  {fmt('Back')}", callback_data="menu:home"),
+            ]
         ]
     )
 
@@ -362,6 +405,7 @@ def settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
     ann_lbl = "ON" if settings.get("announce_enabled") else "OFF"
     idel_lbl = "ON" if settings.get("instant_delete_enabled") else "OFF"
     idel_sec = int(settings.get("instant_delete_seconds") or 2)
+    scope_lbl = "Everyone" if settings.get("instant_delete_all") else "Members"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -379,6 +423,12 @@ def settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
                     text=f"{fmt('Delay')}: {idel_sec}s",
                     callback_data=f"cfg:cycle_instant_del:{cid}",
                 ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"👥  {fmt('Delete Scope')}: {fmt(scope_lbl)}",
+                    callback_data=f"cfg:toggle_instant_scope:{cid}",
+                )
             ],
             [
                 InlineKeyboardButton(
