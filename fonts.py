@@ -61,8 +61,9 @@ def help_text() -> str:
     return (
         f"<b>📖 {fmt(f'{brand_upper} COMMAND GUIDE')}</b>\n"
         f"{DIVIDER}\n"
-        f"<blockquote><b>{fmt('Movie & IMDb')}</b>\n"
+        f"<blockquote><b>{fmt('Movie, IMDb & Letterboxd')}</b>\n"
         f"/imdb <code>title</code> — {fmt('Instant film details & poster')}\n"
+        f"/letterboxd <code>username</code> — {fmt('Latest diary & ratings (RSS)')}\n"
         f"<i>{fmt('Works with or without an OMDb API key.')}</i></blockquote>\n\n"
         f"<blockquote><b>{fmt('Group Automation')}</b>\n"
         f"/settings — {fmt('Open interactive control panel')}\n"

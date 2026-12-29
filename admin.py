@@ -21,7 +21,7 @@ from database.db import (
 )
 from handlers.settings import _is_admin, open_group_selector
 from utils.fonts import announcement_keyboard, announcement_text, fmt
-from utils.imdb import format_movie_card, lookup_movie
+from utils.imdb import format_letterboxd_card, format_movie_card, lookup_letterboxd_user, lookup_movie
 
 router = Router()
 
@@ -47,6 +47,30 @@ async def cmd_imdb(message: Message, command: CommandObject) -> None:
         except Exception:
             pass
     await status.edit_text(caption, reply_markup=kb)
+
+
+@router.message(Command("letterboxd", "lb"))
+async def cmd_letterboxd(message: Message, command: CommandObject) -> None:
+    username = (command.args or "").strip().lstrip("@")
+    if not username:
+        await message.reply("Usage: <code>/letterboxd username</code> (or <code>/lb username</code>)")
+        return
+    status = await message.answer(f"<i>{fmt('Fetching Letterboxd diary...')}</i>")
+    profile = await lookup_letterboxd_user(username, limit=5)
+    if not profile:
+        await status.edit_text(
+            f"Could not find public Letterboxd profile for <b>{username}</b>."
+        )
+        return
+    caption, kb = format_letterboxd_card(profile)
+    if profile.get("poster"):
+        try:
+            await status.delete()
+            await message.answer_photo(photo=profile["poster"], caption=caption, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    await status.edit_text(caption, reply_markup=kb, disable_web_page_preview=True)
 
 
 @router.message(Command("setannouncement"))
