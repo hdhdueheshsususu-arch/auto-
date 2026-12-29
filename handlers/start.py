@@ -406,6 +406,12 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
     if payload == "surprise" and message.chat.type == "private":
         await send_surprise_card(message)
         return
+    if payload.startswith("rel_") and message.chat.type == "private":
+        parts = payload.split("_", 2)
+        if len(parts) == 3:
+            from utils.releases import send_release_in_dm
+            if await send_release_in_dm(message, parts[1], parts[2]):
+                return
 
     await send_welcome(message)
 
