@@ -123,10 +123,13 @@ async def open_group_selector(target, user_id: int, purpose: str = "panel") -> N
 
 
 async def _render_owner_panel(target) -> None:
+    from utils.releases import get_active_updates_channel, is_autopost_enabled
     groups = await get_all_groups()
     stats = await get_stats()
-    text = owner_panel_text(groups, stats)
-    kb = owner_panel_keyboard(groups)
+    ch = await get_active_updates_channel()
+    ap = await is_autopost_enabled()
+    text = owner_panel_text(groups, stats, updates_channel=ch, autopost_enabled=ap)
+    kb = owner_panel_keyboard(groups, autopost_enabled=ap)
     if isinstance(target, CallbackQuery):
         await _edit_or_send(target, text, kb)
     else:
@@ -310,6 +313,30 @@ async def cb_owner_panel(call: CallbackQuery, state: FSMContext) -> None:
             kb,
         )
         await call.answer()
+        return
+
+    if action == "autopost_toggle":
+        from database.db import set_bot_setting
+        from utils.releases import is_autopost_enabled
+        new_ap = not await is_autopost_enabled()
+        await set_bot_setting("autopost_enabled", "1" if new_ap else "0")
+        await _render_owner_panel(call)
+        await call.answer(f"OTT Auto-Post {'ENABLED' if new_ap else 'DISABLED'}!", show_alert=True)
+        return
+
+    if action == "ott_post_now":
+        from utils.releases import post_new_updates_to_channel
+        await call.answer("Checking live OTT & movie releases...")
+        count, msg = await post_new_updates_to_channel(call.bot, force=True, max_posts=3)
+        await _render_owner_panel(call)
+        await call.message.answer(f"<b>📡 {fmt('CHANNEL UPDATE RESULT')}</b>\n{escape(msg)}")
+        return
+
+    if action == "ott_monthly":
+        from utils.releases import post_monthly_roundup_to_channel
+        await call.answer("Building monthly roundup...")
+        ok, msg = await post_monthly_roundup_to_channel(call.bot, force=True)
+        await call.message.answer(f"<b>📅 {fmt('MONTHLY ROUNDUP')}</b>\n{escape(msg)}")
         return
 
     await call.answer()
