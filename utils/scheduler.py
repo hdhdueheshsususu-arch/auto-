@@ -52,6 +52,10 @@ _PROTECTED_GROUP_COMMANDS = (
     "/announce",
     "/setannouncement",
     "/clearannounce",
+    "/setchannel",
+    "/autopost",
+    "/ottcheck",
+    "/monthlyreport",
 )
 
 
@@ -406,12 +410,27 @@ async def _run_auto_announcements(bot: Bot) -> None:
             logger.warning("Announcement failed in %s: %s", chat_id, exc)
 
 
+async def _run_channel_release_updates(bot: Bot) -> None:
+    try:
+        from utils.releases import (
+            post_monthly_roundup_to_channel,
+            post_new_updates_to_channel,
+            post_weekly_ott_digest_to_channel,
+        )
+        await post_new_updates_to_channel(bot, force=False, max_posts=4)
+        await post_weekly_ott_digest_to_channel(bot, force=False)
+        await post_monthly_roundup_to_channel(bot, force=False)
+    except Exception as exc:
+        logger.warning("Release updater cycle failed: %s", exc)
+
+
 async def start_background_tasks(bot: Bot) -> None:
     while True:
         try:
             await _run_auto_clean(bot)
             await _run_dm_farewells(bot)
             await _run_auto_announcements(bot)
+            await _run_channel_release_updates(bot)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
