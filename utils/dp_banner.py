@@ -454,3 +454,173 @@ def build_thanks_gif() -> bytes:
         optimize=True,
     )
     return buf.getvalue()
+
+
+def build_watchlist_gif(
+    full_name: str,
+    user_id: int,
+    dp_bytes: bytes | None = None,
+    username: str | None = None,
+    movies: list[dict] | None = None,
+) -> bytes:
+    """Ultra-luxury HD 960x540 animated /watchlist GIF with rotating user DP, movie count & official Versora Identity DP."""
+    W, H = 960, 540
+    DP_SIZE = 228
+    DP_CX, DP_CY = 228, 266
+    FRAMES = 28
+
+    if dp_bytes:
+        try:
+            raw_img = Image.open(io.BytesIO(dp_bytes))
+            base_dp = _circle_crop(raw_img, DP_SIZE)
+        except Exception:
+            base_dp = _make_monogram_avatar(full_name, DP_SIZE)
+    else:
+        base_dp = _make_monogram_avatar(full_name, DP_SIZE)
+
+    brand_badge = _load_brand_dp(36)
+    items = list(movies or [])
+    count = len(items)
+    avg_stars = round(sum(int(m.get("stars") or 0) for m in items) / count, 1) if count else 0.0
+
+    clean_name = (full_name.strip() or "Cinephile")[:20]
+    name_size = 44 if len(clean_name) <= 13 else 36
+    kicker_font = _load_font(18, bold=True)
+    name_font = _load_font(name_size, bold=True)
+    stat_num_font = _load_font(30, bold=True)
+    stat_lbl_font = _load_font(15, bold=True)
+    list_font = _load_font(18, bold=True)
+    star_font = _load_font(18, bold=False)
+    badge_font = _load_font(15, bold=True)
+    handle_font = _load_font(17, bold=False)
+
+    gold = (212, 175, 110, 255)
+    gold_light = (248, 229, 185, 255)
+    gold_dim = (212, 175, 110, 108)
+    ivory = (250, 246, 238, 255)
+    muted = (205, 198, 186, 225)
+
+    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY)
+    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aura)
+    halo_r = DP_SIZE // 2 + 48
+    ad.ellipse((DP_CX - halo_r, DP_CY - halo_r, DP_CX + halo_r, DP_CY + halo_r), fill=(212, 175, 110, 68))
+    aura = aura.filter(ImageFilter.GaussianBlur(28))
+
+    handle_text = f"@{username.lstrip('@')}" if username else f"ID {user_id}"
+    frames: list[Image.Image] = []
+
+    for i in range(FRAMES):
+        t = i / FRAMES
+        angle = 360.0 * t
+        rad = math.radians(angle)
+
+        base = backdrop_rgb.convert("RGBA")
+        base = Image.alpha_composite(base, aura)
+
+        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        _draw_lux_frame(draw, W, H)
+
+        # Diagonal soft light sweep
+        sweep_x = int(-260 + (W + 520) * ((t * 1.1) % 1.0))
+        draw.polygon(
+            [(sweep_x, 0), (sweep_x + 125, 0), (sweep_x - 140, H), (sweep_x - 265, H)],
+            fill=(248, 229, 185, 15),
+        )
+
+        # Drifting champagne gold bokeh sparkles
+        for k in range(24):
+            px = int((k * 71 + i * 5) % (W - 70) + 35)
+            py = int(((k * 43) - i * 11) % (H - 70) + 35)
+            rr = 2 if k % 3 == 0 else 1
+            alpha = int(75 + 140 * abs(math.sin(rad + k * 0.85)))
+            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, alpha))
+
+        # Orbiting metallic rings around user DP
+        outer_r = DP_SIZE // 2 + 34
+        draw.ellipse((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), outline=(212, 175, 110, 56), width=2)
+        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle, end=angle + 118, fill=gold_light, width=6)
+        draw.arc((DP_CX - outer_r, DP_CY - outer_r, DP_CX + outer_r, DP_CY + outer_r), start=angle + 180, end=angle + 298, fill=gold, width=6)
+
+        mid_r = DP_SIZE // 2 + 19
+        draw.arc((DP_CX - mid_r, DP_CY - mid_r, DP_CX + mid_r, DP_CY + mid_r), start=-angle * 2, end=-angle * 2 + 215, fill=gold_dim, width=3)
+
+        for offset in (0.0, math.pi):
+            ox = DP_CX + math.cos(rad + offset) * outer_r
+            oy = DP_CY + math.sin(rad + offset) * outer_r
+            draw.ellipse((ox - 9, oy - 9, ox + 9, oy + 9), fill=(248, 229, 185, 76))
+            draw.ellipse((ox - 5, oy - 5, ox + 5, oy + 5), fill=gold_light)
+
+        disc_r = DP_SIZE // 2 + 6
+        draw.ellipse((DP_CX - disc_r, DP_CY - disc_r, DP_CX + disc_r, DP_CY + disc_r), fill=(15, 16, 22, 255), outline=gold, width=5)
+
+        frame = Image.alpha_composite(base, overlay)
+
+        # Smoothly rotate circular user DP (zero green square!)
+        dp_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        rotated_dp = base_dp.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False)
+        dp_layer.paste(rotated_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2))
+        frame = Image.alpha_composite(frame, dp_layer)
+
+        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        td = ImageDraw.Draw(top)
+        bezel_r = DP_SIZE // 2 + 2
+        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
+
+        # Vertical divider
+        td.line((396, 84, 396, H - 96), fill=(212, 175, 110, 86), width=2)
+
+        rx = 428
+        td.text((rx, 66), f"{BRAND_NAME.upper()}  ·  CINEMA WATCHLIST", font=kicker_font, fill=gold)
+        td.line((rx, 98, W - 52, 98), fill=gold_dim, width=2)
+
+        td.text((rx, 114), clean_name, font=name_font, fill=ivory)
+        td.text((rx, 168), handle_text, font=handle_font, fill=muted)
+
+        # Stats pills: Total Films Rated + Avg / 4
+        py = 206
+        ph = 70
+        p1_w = 230
+        p2_w = 220
+        td.rounded_rectangle((rx, py, rx + p1_w, py + ph), radius=12, fill=(20, 22, 30, 238), outline=(212, 175, 110, 170), width=2)
+        td.text((rx + 18, py + 11), str(count), font=stat_num_font, fill=gold_light)
+        td.text((rx + 18, py + 45), "FILMS RATED", font=stat_lbl_font, fill=gold)
+
+        p2_x = rx + p1_w + 16
+        td.rounded_rectangle((p2_x, py, p2_x + p2_w, py + ph), radius=12, fill=(20, 22, 30, 238), outline=(212, 175, 110, 125), width=2)
+        td.text((p2_x + 18, py + 11), f"{avg_stars} / 4", font=stat_num_font, fill=ivory)
+        td.text((p2_x + 18, py + 45), "AVERAGE STARS", font=stat_lbl_font, fill=gold)
+
+        # Top 4 recent starred movies rendered directly on the card
+        list_y = 298
+        td.text((rx, list_y), "RECENT WATCHED", font=stat_lbl_font, fill=gold)
+        list_y += 28
+        if not items:
+            td.text((rx, list_y + 8), "Rate any film with /letterboxd", font=list_font, fill=muted)
+        else:
+            for m in items[:4]:
+                st = max(1, min(4, int(m.get("stars") or 1)))
+                mtitle = str(m.get("title") or "Movie")[:24]
+                yr = str(m.get("year") or "")
+                label = f"{mtitle} ({yr})" if yr and yr != "N/A" else mtitle
+                star_str = "★" * st + "☆" * (4 - st)
+                td.text((rx, list_y), star_str, font=star_font, fill=gold_light)
+                td.text((rx + 96, list_y), label, font=list_font, fill=ivory)
+                list_y += 30
+
+        frame = Image.alpha_composite(frame, top)
+        frame = _draw_identity_watermark(frame, brand_badge, W - 52, H - 56, badge_font)
+        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
+
+    buf = io.BytesIO()
+    frames[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=75,
+        loop=0,
+        optimize=True,
+    )
+    return buf.getvalue()
