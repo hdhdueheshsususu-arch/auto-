@@ -77,12 +77,19 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeDefault,
+    MenuButtonCommands,
+)
 
 from config import BOT_TOKEN, BRAND_NAME
 import database.db as _db_mod
 from database.db import init_db
 from handlers import admin, settings, start
-from utils.scheduler import start_background_tasks
+from utils.scheduler import InstantDeleteMiddleware, start_background_tasks
 
 
 async def main() -> None:
@@ -105,6 +112,7 @@ async def main() -> None:
     )
 
     dp = Dispatcher(storage=MemoryStorage())
+    dp.message.outer_middleware(InstantDeleteMiddleware())
     dp.include_router(start.router)
     dp.include_router(settings.router)
     dp.include_router(admin.router)
@@ -115,6 +123,20 @@ async def main() -> None:
     print(f"🎬 {BRAND_NAME.upper()} BOT ONLINE")
 
     try:
+        menu_commands = [
+            BotCommand(command="start", description="Start the bot"),
+            BotCommand(command="help", description="Command guide & help"),
+        ]
+        try:
+            for scope in (
+                BotCommandScopeDefault(),
+                BotCommandScopeAllPrivateChats(),
+                BotCommandScopeAllGroupChats(),
+            ):
+                await bot.set_my_commands(menu_commands, scope=scope)
+            await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        except Exception as exc:
+            logging.warning("Could not set bot menu commands: %s", exc)
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(bot)
     finally:
