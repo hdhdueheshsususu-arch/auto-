@@ -3,23 +3,30 @@ from html import escape
 
 from aiogram import F, Router
 from aiogram.enums import ChatMemberStatus
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import BOT_USERNAME, OWNER_ID
 from database.db import (
     ensure_group,
     get_all_groups,
     get_group,
+    get_stats,
+    list_mongo_collections,
+    set_all_groups_instant_delete,
     update_group_field,
 )
 from utils.fonts import (
+    DIVIDER,
     announce_prompt_text,
     announcement_text,
     cancel_announce_keyboard,
     fmt,
+    owner_panel_keyboard,
+    owner_panel_text,
     select_group_keyboard,
     select_group_text,
     settings_keyboard,
@@ -29,6 +36,17 @@ from utils.fonts import (
 router = Router()
 
 INTERVAL_STEPS = [1, 5, 15, 30, 60, 120, 360]
+INSTANT_DEL_STEPS = [2, 3, 5, 10, 1]
+
+
+def _next_instant_delay(current: int) -> int:
+    if current in INSTANT_DEL_STEPS:
+        return INSTANT_DEL_STEPS[(INSTANT_DEL_STEPS.index(current) + 1) % len(INSTANT_DEL_STEPS)]
+    return 2
+
+
+def _is_owner(user_id: int | None) -> bool:
+    return bool(OWNER_ID and user_id and user_id == OWNER_ID)
 
 
 class AnnouncementStates(StatesGroup):
@@ -63,10 +81,27 @@ def _next_interval(current: int) -> int:
 
 
 async def _edit_or_send(call: CallbackQuery, text: str, kb) -> None:
-    if call.message.animation or call.message.photo:
-        await call.message.edit_caption(caption=text, reply_markup=kb)
-    else:
+    if not call.message:
+        return
+    is_media = bool(call.message.animation or call.message.photo)
+    if is_media:
+        if len(text) > 1020:
+            await call.message.answer(text=text, reply_markup=kb)
+            return
+        try:
+            await call.message.edit_caption(caption=text, reply_markup=kb)
+            return
+        except TelegramBadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+            await call.message.answer(text=text, reply_markup=kb)
+            return
+    try:
         await call.message.edit_text(text=text, reply_markup=kb)
+    except TelegramBadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return
+        await call.message.answer(text=text, reply_markup=kb)
 
 
 async def open_group_selector(target, user_id: int, purpose: str = "panel") -> None:
@@ -75,7 +110,23 @@ async def open_group_selector(target, user_id: int, purpose: str = "panel") -> N
     username = BOT_USERNAME or me.username or ""
     groups = await _admin_groups_for_user(bot, user_id)
     text = select_group_text(has_groups=bool(groups))
-    kb = select_group_keyboard(groups, purpose=purpose, bot_username=username)
+    kb = select_group_keyboard(
+        groups,
+        purpose=purpose,
+        bot_username=username,
+        is_owner=_is_owner(user_id),
+    )
+    if isinstance(target, CallbackQuery):
+        await _edit_or_send(target, text, kb)
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def _render_owner_panel(target) -> None:
+    groups = await get_all_groups()
+    stats = await get_stats()
+    text = owner_panel_text(groups, stats)
+    kb = owner_panel_keyboard(groups)
     if isinstance(target, CallbackQuery):
         await _edit_or_send(target, text, kb)
     else:
@@ -88,7 +139,9 @@ async def _render_group_panel(target, chat_id: int) -> None:
         if isinstance(target, CallbackQuery):
             await target.answer("Group not found. Tap Refresh.", show_alert=True)
         return
-    text = settings_text(group.get("title") or f"Group {chat_id}", group)
+    from utils.scheduler import bot_can_delete_in_chat
+    can_del = await bot_can_delete_in_chat(target.bot, chat_id)
+    text = settings_text(group.get("title") or f"Group {chat_id}", group, bot_can_delete=can_del)
     kb = settings_keyboard(group)
     if isinstance(target, CallbackQuery):
         await _edit_or_send(target, text, kb)
@@ -145,17 +198,121 @@ async def cb_config_action(call: CallbackQuery) -> None:
         await call.answer("Group not found.", show_alert=True)
         return
 
+    alert_msg = "Updated"
+    show_alert = False
     if action == "toggle_clean":
-        await update_group_field(chat_id, "clean_enabled", 0 if group["clean_enabled"] else 1)
+        await update_group_field(chat_id, "clean_enabled", 0 if group.get("clean_enabled") else 1)
     elif action == "cycle_clean":
-        await update_group_field(chat_id, "clean_interval", _next_interval(int(group["clean_interval"])))
+        await update_group_field(chat_id, "clean_interval", _next_interval(int(group.get("clean_interval") or 60)))
     elif action == "toggle_announce":
-        await update_group_field(chat_id, "announce_enabled", 0 if group["announce_enabled"] else 1)
+        await update_group_field(chat_id, "announce_enabled", 0 if group.get("announce_enabled") else 1)
     elif action == "cycle_announce":
-        await update_group_field(chat_id, "announce_interval", _next_interval(int(group["announce_interval"])))
+        await update_group_field(chat_id, "announce_interval", _next_interval(int(group.get("announce_interval") or 1)))
+    elif action == "toggle_instant_del":
+        new_val = 0 if group.get("instant_delete_enabled") else 1
+        await update_group_field(chat_id, "instant_delete_enabled", new_val)
+        if new_val:
+            from utils.scheduler import bot_can_delete_in_chat
+            if not await bot_can_delete_in_chat(call.bot, chat_id):
+                alert_msg = "⚠️ Make bot Admin with 'Delete Messages' permission so 2s delete works!"
+                show_alert = True
+    elif action == "cycle_instant_del":
+        cur_sec = int(group.get("instant_delete_seconds") or 2)
+        await update_group_field(chat_id, "instant_delete_seconds", _next_instant_delay(cur_sec))
+    elif action == "toggle_instant_scope":
+        new_scope = 0 if group.get("instant_delete_all") else 1
+        await update_group_field(chat_id, "instant_delete_all", new_scope)
+        alert_msg = (
+            "Scope: EVERYONE (deletes Admin/Owner non-command msgs too!)"
+            if new_scope
+            else "Scope: MEMBERS ONLY (Admins & Owner spared)"
+        )
+        show_alert = True
 
     await _render_group_panel(call, chat_id)
-    await call.answer("Updated")
+    await call.answer(alert_msg, show_alert=show_alert)
+
+
+@router.message(Command("owner", "panel", ignore_case=True))
+async def cmd_owner_panel(message: Message) -> None:
+    if not message.from_user or not _is_owner(message.from_user.id):
+        return
+    await _render_owner_panel(message)
+
+
+@router.callback_query(F.data.startswith("own:"))
+async def cb_owner_panel(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.from_user or not _is_owner(call.from_user.id):
+        await call.answer("Owner only.", show_alert=True)
+        return
+    await state.clear()
+    parts = call.data.split(":")
+    action = parts[1] if len(parts) >= 2 else "panel"
+
+    if action == "panel":
+        await _render_owner_panel(call)
+        await call.answer()
+        return
+
+    if action == "idel_all" and len(parts) >= 3:
+        enabled = 1 if parts[2] == "1" else 0
+        count = await set_all_groups_instant_delete(enabled, seconds=2)
+        await _render_owner_panel(call)
+        label = "ENABLED" if enabled else "DISABLED"
+        await call.answer(f"2s Member Delete {label} on {count} group(s)!", show_alert=True)
+        return
+
+    if action == "idel_grp" and len(parts) >= 3:
+        chat_id = int(parts[2])
+        group = await get_group(chat_id)
+        if not group:
+            await call.answer("Group not found.", show_alert=True)
+            return
+        new_val = 0 if group.get("instant_delete_enabled") else 1
+        await update_group_field(chat_id, "instant_delete_enabled", new_val)
+        await _render_owner_panel(call)
+        state_lbl = "ON" if new_val else "OFF"
+        await call.answer(f"2s Member Delete {state_lbl} for {(group.get('title') or 'Group')[:24]}")
+        return
+
+    if action == "stats":
+        s = await get_stats()
+        mongo_line = (
+            f"<code>{s['mongo_users']}</code> ({s['mongo_source']})"
+            if s.get("mongo_connected")
+            else "<i>Not connected</i>"
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"←  {fmt('Owner Panel')}", callback_data="own:panel")]
+        ])
+        await _edit_or_send(
+            call,
+            f"<b>📊 {fmt('BOT STATISTICS')}</b>\n{DIVIDER}\n"
+            f"<b>◈</b>  {fmt('Total Members')}: <code>{s['users']}</code>\n"
+            f"<b>◈</b>  {fmt('MongoDB Members')}: {mongo_line}\n"
+            f"<b>◈</b>  {fmt('Local SQLite Users')}: <code>{s['sqlite_users']}</code>\n"
+            f"<b>◈</b>  {fmt('Groups')}: <code>{s['groups']}</code>\n"
+            f"<b>◈</b>  {fmt('Queued Deletes')}: <code>{s['queued_deletes']}</code>",
+            kb,
+        )
+        await call.answer()
+        return
+
+    if action == "mongo":
+        cols = await list_mongo_collections()
+        body = "\n".join(f"• <code>{escape(c)}</code>" for c in cols[:20]) if cols else "<i>No collections found / disconnected.</i>"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"←  {fmt('Owner Panel')}", callback_data="own:panel")]
+        ])
+        await _edit_or_send(
+            call,
+            f"<b>🗄 {fmt('MONGODB COLLECTIONS')}</b>\n{DIVIDER}\n{body}",
+            kb,
+        )
+        await call.answer()
+        return
+
+    await call.answer()
 
 
 @router.callback_query(F.data.startswith("ann:set:"))
