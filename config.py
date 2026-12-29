@@ -39,3 +39,10 @@ DATABASE_PATH = os.getenv("DATABASE_PATH", "database/movie_bot.db").strip()
 MONGO_URI = os.getenv("MONGO_URI", "").strip()
 MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "").strip()
 MONGO_USERS_COLLECTION = os.getenv("MONGO_USERS_COLLECTION", "users").strip() or "users"
+
+# Auto OTT & New Movie Releases Channel Updater (optional; also configurable live via /setchannel)
+UPDATES_CHANNEL_ID = os.getenv("UPDATES_CHANNEL_ID", "").strip()
+AUTO_POST_ENABLED = os.getenv("AUTO_POST_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+AUTO_POST_INTERVAL_MINUTES = max(10, _parse_int_env("AUTO_POST_INTERVAL_MINUTES", 15))
+# Optional free key from https://www.themoviedb.org/settings/api (enhances OTT watch providers & posters)
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
