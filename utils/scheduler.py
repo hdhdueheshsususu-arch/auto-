@@ -26,10 +26,11 @@ from database.db import (
     unprotect_message,
     update_group_field,
 )
-from utils.dp_banner import build_thanks_gif
+from utils.dp_banner import build_thanks_gif, build_welcome_gif
 from utils.fonts import announcement_keyboard, announcement_text, thanks_farewell_caption
 
 logger = logging.getLogger("versora.scheduler")
+_RUNTIME_WELCOME_FID: str = ""
 
 
 async def _run_auto_clean(bot: Bot) -> None:
@@ -109,39 +110,72 @@ async def _run_dm_farewells(bot: Bot) -> None:
 
 
 async def send_group_announcement_banner(bot: Bot, chat_id: int, caption: str, reply_markup):
-    """Send animated banner + Surprise description + Surprise button to a group."""
+    """Send animated banner + Surprise description + Surprise button to a group (always animated!)."""
+    global _RUNTIME_WELCOME_FID
+    active_fid = BANNER_FILE_ID or _RUNTIME_WELCOME_FID
+
     if len(caption) <= 1024:
-        if BANNER_FILE_ID:
+        if active_fid:
             try:
                 return await bot.send_animation(
                     chat_id=chat_id,
-                    animation=BANNER_FILE_ID,
+                    animation=active_fid,
                     caption=caption,
                     reply_markup=reply_markup,
                 )
             except Exception:
-                pass
+                _RUNTIME_WELCOME_FID = ""
         if BANNER_PATH and os.path.exists(BANNER_PATH):
             try:
-                return await bot.send_animation(
+                msg = await bot.send_animation(
                     chat_id=chat_id,
                     animation=FSInputFile(BANNER_PATH),
                     caption=caption,
                     reply_markup=reply_markup,
                 )
+                if msg.animation:
+                    _RUNTIME_WELCOME_FID = msg.animation.file_id
+                return msg
             except Exception:
                 pass
+        try:
+            gif_bytes = await asyncio.to_thread(build_welcome_gif)
+            msg = await bot.send_animation(
+                chat_id=chat_id,
+                animation=BufferedInputFile(gif_bytes, filename="versora_banner.gif"),
+                caption=caption,
+                reply_markup=reply_markup,
+            )
+            if msg.animation:
+                _RUNTIME_WELCOME_FID = msg.animation.file_id
+            return msg
+        except Exception as exc:
+            logger.warning("Group banner fallback failed: %s", exc)
     else:
-        if BANNER_FILE_ID:
+        if active_fid:
             try:
-                anim_msg = await bot.send_animation(chat_id=chat_id, animation=BANNER_FILE_ID)
+                anim_msg = await bot.send_animation(chat_id=chat_id, animation=active_fid)
                 await protect_message(chat_id, anim_msg.message_id)
             except Exception:
-                pass
+                _RUNTIME_WELCOME_FID = ""
         elif BANNER_PATH and os.path.exists(BANNER_PATH):
             try:
                 anim_msg = await bot.send_animation(chat_id=chat_id, animation=FSInputFile(BANNER_PATH))
                 await protect_message(chat_id, anim_msg.message_id)
+                if anim_msg.animation:
+                    _RUNTIME_WELCOME_FID = anim_msg.animation.file_id
+            except Exception:
+                pass
+        else:
+            try:
+                gif_bytes = await asyncio.to_thread(build_welcome_gif)
+                anim_msg = await bot.send_animation(
+                    chat_id=chat_id,
+                    animation=BufferedInputFile(gif_bytes, filename="versora_banner.gif"),
+                )
+                await protect_message(chat_id, anim_msg.message_id)
+                if anim_msg.animation:
+                    _RUNTIME_WELCOME_FID = anim_msg.animation.file_id
             except Exception:
                 pass
     return await bot.send_message(
