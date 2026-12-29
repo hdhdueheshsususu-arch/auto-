@@ -24,6 +24,7 @@ from config import (
 from database.db import (
     count_all_posted_updates,
     get_bot_setting,
+    get_posted_update,
     get_recent_posted_updates,
     is_update_posted,
     mark_update_posted,
@@ -391,24 +392,122 @@ def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup
         f"<i>— {escape(BRAND_NAME)} · @{escape(BOT_USERNAME or 'multivoxbot')}</i>"
     )[:1020]
 
+    bot_uname = (BOT_USERNAME or "multivoxbot").lstrip("@")
+    uk = str(item.get("update_key") or "").strip()
+    if uk:
+        imdb_btn_url = f"https://t.me/{bot_uname}?start=rel_imdb_{uk}"
+        lb_btn_url = f"https://t.me/{bot_uname}?start=rel_lb_{uk}"
+        src_btn_url = f"https://t.me/{bot_uname}?start=rel_src_{uk}"
+    else:
+        imdb_btn_url = f"https://t.me/{bot_uname}?start=start"
+        lb_btn_url = f"https://t.me/{bot_uname}?start=start"
+        src_btn_url = f"https://t.me/{bot_uname}?start=start"
+    row1 = [
+        InlineKeyboardButton(text="⭐  IMDb", url=imdb_btn_url),
+        InlineKeyboardButton(text="🟢  Letterboxd", url=lb_btn_url),
+    ]
+    row2 = [
+        InlineKeyboardButton(text=f"📰  {fmt('Source')}", url=src_btn_url),
+        InlineKeyboardButton(text=f"🤖  {fmt('Open Bot')}", url=f"https://t.me/{bot_uname}?start=start"),
+    ]
+    return caption, InlineKeyboardMarkup(inline_keyboard=[row1, row2])
+
+
+async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
+    """Open a channel release button directly inside the bot DM with rich interactive cards."""
+    item = await get_posted_update(update_key)
+    if not item:
+        return False
+
+    title = str(item.get("title") or "Movie Update")
+    year = str(item.get("year") or "")
+    platform = str(item.get("platform") or "TBA")
+    rel_date = str(item.get("release_date") or "TBA")
+    src_url = str(item.get("url") or "")
+    poster = str(item.get("poster") or "")
+    overview = str(item.get("overview") or "")
     imdb_id = str(item.get("imdb_id") or "")
+    rating = item.get("rating") or None
+    lb_url = str(item.get("lb_url") or f"https://letterboxd.com/search/{quote(title)}/")
     imdb_url = (
         f"https://www.imdb.com/title/{imdb_id}/"
         if imdb_id.startswith("tt")
-        else f"https://www.imdb.com/find/?q={quote(str(item.get('title') or ''))}"
+        else f"https://www.imdb.com/find/?q={quote(title)}"
     )
-    lb_url = str(item.get("lb_url") or f"https://letterboxd.com/search/{quote(str(item.get('title') or ''))}/")
-    row1 = [
-        InlineKeyboardButton(text="⭐  IMDb", url=imdb_url),
-        InlineKeyboardButton(text="🟢  Letterboxd", url=lb_url),
+
+    if mode in ("imdb", "lb"):
+        status = await message.answer(f"<i>{fmt('Loading movie card...')}</i>")
+        movie = None
+        try:
+            movie = await lookup_movie(f"{title} {year}".strip())
+        except Exception:
+            movie = None
+        if not movie:
+            movie = {
+                "title": title,
+                "year": year or "N/A",
+                "type": "Feature Film",
+                "rating": rating or None,
+                "genre": platform,
+                "runtime": None,
+                "cast": "N/A",
+                "plot": overview or f"Platform: {platform} · Release Date: {rel_date}",
+                "imdb_id": imdb_id,
+                "lb_url": lb_url,
+                "poster": poster or None,
+                "source": "IMDb + Letterboxd",
+            }
+        from handlers.admin import _send_movie_result
+        await _send_movie_result(message, status, movie)
+        meta_row = [
+            InlineKeyboardButton(text="⭐  Open IMDb", url=imdb_url),
+            InlineKeyboardButton(text="🟢  Open Letterboxd", url=lb_url),
+        ]
+        rows = [meta_row]
+        if src_url.startswith("http"):
+            rows.append([InlineKeyboardButton(text=f"📰  {fmt('Read Full Source')}", url=src_url)])
+        rows.append([InlineKeyboardButton(text=f"←  {fmt('Menu')}", callback_data="menu:home")])
+        await message.answer(
+            f"<b>◈</b>  {fmt('Platform')}: <b>{escape(platform)}</b>  ·  "
+            f"<b>◈</b>  {fmt('Release')}: <b>{escape(rel_date)}</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return True
+
+    # mode == "src" (or any other release detail tap)
+    title_line = f"<b>{escape(title)}</b> ({escape(year)})" if year else f"<b>{escape(title)}</b>"
+    note_block = f"\n<blockquote>{escape(overview[:600])}</blockquote>" if overview else ""
+    rating_line = f"<b>{escape(str(rating))} / 10</b>" if rating else f"<i>{fmt('Check IMDb')}</i>"
+    caption = (
+        f"<b>📰 {fmt('RELEASE UPDATE DETAILS')}</b>\n"
+        f"{DIVIDER}\n"
+        f"{title_line}\n\n"
+        f"<b>◈</b>  {fmt('Platform')}: <b>{escape(platform)}</b>\n"
+        f"<b>◈</b>  {fmt('Release Date')}: <b>{escape(rel_date)}</b>\n"
+        f"<b>◈</b>  {fmt('IMDb')}: {rating_line}"
+        f"{note_block}"
+    )[:1020]
+    rows = [
+        [
+            InlineKeyboardButton(text="⭐  IMDb", url=imdb_url),
+            InlineKeyboardButton(text="🟢  Letterboxd", url=lb_url),
+        ]
     ]
-    row2: list[InlineKeyboardButton] = []
-    src_url = str(item.get("url") or "")
     if src_url.startswith("http"):
-        row2.append(InlineKeyboardButton(text=f"📰  {fmt('Source')}", url=src_url))
-    bot_uname = (BOT_USERNAME or "multivoxbot").lstrip("@")
-    row2.append(InlineKeyboardButton(text=f"🤖  {fmt('Open Bot')}", url=f"https://t.me/{bot_uname}?start=start"))
-    return caption, InlineKeyboardMarkup(inline_keyboard=[row1, row2])
+        rows.append([InlineKeyboardButton(text=f"🔗  {fmt('Open Original Article')}", url=src_url)])
+    rows.append([
+        InlineKeyboardButton(text=f"🍿  {fmt('More OTT Releases')}", callback_data="hub:ott"),
+        InlineKeyboardButton(text=f"←  {fmt('Menu')}", callback_data="menu:home"),
+    ])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    if poster.startswith("http"):
+        try:
+            await message.answer_photo(photo=poster, caption=caption, reply_markup=kb)
+            return True
+        except Exception:
+            pass
+    await message.answer(caption, reply_markup=kb, disable_web_page_preview=False)
+    return True
 
 
 def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
@@ -520,7 +619,6 @@ async def post_new_updates_to_channel(
     for it in to_post:
         enriched = await _enrich_with_imdb(it)
         try:
-            await _send_channel_item(bot, target, enriched)
             await mark_update_posted(
                 enriched["update_key"],
                 enriched.get("category", "ott"),
@@ -528,7 +626,14 @@ async def post_new_updates_to_channel(
                 enriched.get("platform", ""),
                 enriched.get("release_date", ""),
                 enriched.get("url", ""),
+                poster=str(enriched.get("poster") or ""),
+                overview=str(enriched.get("overview") or enriched.get("headline") or ""),
+                imdb_id=str(enriched.get("imdb_id") or ""),
+                lb_url=str(enriched.get("lb_url") or ""),
+                year=str(enriched.get("year") or ""),
+                rating="" if enriched.get("rating") is None else str(enriched.get("rating")),
             )
+            await _send_channel_item(bot, target, enriched)
             posted += 1
             await asyncio.sleep(3)
         except TelegramRetryAfter as exc:
