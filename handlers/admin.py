@@ -3,43 +3,48 @@ import io
 import re
 import time
 
+from html import escape
+
 from aiogram import F, Router
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import BOT_USERNAME, OWNER_ID
 from database.db import (
+    cache_movie,
     ensure_group,
     get_all_user_ids,
+    get_cached_movie,
     get_stats,
+    get_user_movie_rating,
+    get_user_watchlist,
     import_user_ids_bulk,
     init_mongo,
     list_mongo_collections,
     protect_message,
+    save_watchlist_entry,
     track_message,
     update_group_field,
 )
 from handlers.settings import _is_admin, open_group_selector
-from utils.fonts import announcement_keyboard, announcement_text, fmt
-from utils.imdb import format_letterboxd_card, format_movie_card, lookup_letterboxd_user, lookup_movie
+from utils.dp_banner import build_watchlist_gif
+from utils.fonts import DIVIDER, announcement_keyboard, announcement_text, fmt
+from utils.imdb import (
+    build_movie_keyboard,
+    format_letterboxd_card,
+    format_movie_card,
+    lookup_letterboxd_user,
+    lookup_movie,
+)
 
 router = Router()
 
 
-@router.message(Command("imdb"))
-async def cmd_imdb(message: Message, command: CommandObject) -> None:
-    query = (command.args or "").strip()
-    if not query:
-        await message.reply(f"Usage: <code>/imdb Interstellar</code>")
-        return
-    status = await message.answer(f"<i>{fmt('Searching IMDb...')}</i>")
-    movie = await lookup_movie(query)
-    if not movie:
-        await status.edit_text(f"No match found for <b>{query}</b>.")
-        return
-
-    caption, kb = format_movie_card(movie)
+async def _send_movie_result(message: Message, status: Message, movie: dict) -> None:
+    movie_key = await cache_movie(movie)
+    existing_stars = await get_user_movie_rating(message.from_user.id, movie_key) if message.from_user else 0
+    caption, kb = format_movie_card(movie, movie_key=movie_key, selected_stars=existing_stars)
     if movie.get("poster"):
         try:
             await status.delete()
@@ -50,28 +55,207 @@ async def cmd_imdb(message: Message, command: CommandObject) -> None:
     await status.edit_text(caption, reply_markup=kb)
 
 
+@router.message(Command("imdb"))
+async def cmd_imdb(message: Message, command: CommandObject) -> None:
+    query = (command.args or "").strip()
+    if not query:
+        await message.reply("Usage: <code>/imdb Interstellar</code> (or <code>/imdb Kumbalangi Nights 2019</code>)")
+        return
+    status = await message.answer(f"<i>{fmt('Searching exact movie...')}</i>")
+    movie = await lookup_movie(query)
+    if not movie:
+        await status.edit_text(f"No match found for <b>{escape(query)}</b>.")
+        return
+    await _send_movie_result(message, status, movie)
+
+
 @router.message(Command("letterboxd", "lb"))
 async def cmd_letterboxd(message: Message, command: CommandObject) -> None:
-    username = (command.args or "").strip().lstrip("@")
-    if not username:
-        await message.reply("Usage: <code>/letterboxd username</code> (or <code>/lb username</code>)")
-        return
-    status = await message.answer(f"<i>{fmt('Fetching Letterboxd diary...')}</i>")
-    profile = await lookup_letterboxd_user(username, limit=5)
-    if not profile:
-        await status.edit_text(
-            f"Could not find public Letterboxd profile for <b>{username}</b>."
+    raw = (command.args or "").strip()
+    if not raw:
+        await message.reply(
+            "Usage:\n"
+            "• <code>/letterboxd Inception</code> — Exact film card + 4★ Watchlist\n"
+            "• <code>/lb @username</code> — Public Letterboxd diary (RSS)"
         )
         return
-    caption, kb = format_letterboxd_card(profile)
-    if profile.get("poster"):
-        try:
-            await status.delete()
-            await message.answer_photo(photo=profile["poster"], caption=caption, reply_markup=kb)
+
+    # Explicit @username -> public Letterboxd RSS diary
+    if raw.startswith("@"):
+        uname = raw.lstrip("@").strip()
+        status = await message.answer(f"<i>{fmt('Fetching Letterboxd diary...')}</i>")
+        profile = await lookup_letterboxd_user(uname, limit=5)
+        if not profile:
+            await status.edit_text(f"Could not find public Letterboxd profile for <b>{escape(uname)}</b>.")
             return
-        except Exception:
-            pass
-    await status.edit_text(caption, reply_markup=kb, disable_web_page_preview=True)
+        caption, kb = format_letterboxd_card(profile)
+        if profile.get("poster"):
+            try:
+                await status.delete()
+                await message.answer_photo(photo=profile["poster"], caption=caption, reply_markup=kb)
+                return
+            except Exception:
+                pass
+        await status.edit_text(caption, reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    # Otherwise -> accurate multi-source movie search with 4-star rating buttons!
+    status = await message.answer(f"<i>{fmt('Searching Letterboxd & IMDb...')}</i>")
+    movie = await lookup_movie(raw)
+    if movie:
+        await _send_movie_result(message, status, movie)
+        return
+
+    # Fallback: if no movie match and no spaces, try Letterboxd profile RSS
+    if " " not in raw:
+        profile = await lookup_letterboxd_user(raw, limit=5)
+        if profile:
+            caption, kb = format_letterboxd_card(profile)
+            await status.edit_text(caption, reply_markup=kb, disable_web_page_preview=True)
+            return
+
+    await status.edit_text(
+        f"Could not find <b>{escape(raw)}</b>. Try adding the year, e.g. <code>/lb {escape(raw)} 2019</code>."
+    )
+
+
+@router.callback_query(F.data.startswith("wl:r:"))
+async def cb_rate_movie(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.data:
+        await callback.answer()
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer("Invalid rating button.", show_alert=True)
+        return
+    movie_key = parts[2]
+    try:
+        stars = int(parts[3])
+    except ValueError:
+        await callback.answer()
+        return
+    if stars < 1 or stars > 4:
+        await callback.answer()
+        return
+
+    movie = await get_cached_movie(movie_key)
+    if not movie:
+        await callback.answer("Movie expired — search again with /letterboxd.", show_alert=True)
+        return
+
+    total = await save_watchlist_entry(callback.from_user.id, movie, stars)
+    new_kb = build_movie_keyboard(movie, movie_key=movie_key, selected_stars=stars)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=new_kb)
+    except Exception:
+        pass
+    await callback.answer(
+        f"{'★' * stars}{'☆' * (4 - stars)} Added \"{movie['title'][:32]}\" to your Watchlist! (Total: {total})",
+        show_alert=False,
+    )
+
+
+async def _download_user_dp(bot, user_id: int) -> bytes | None:
+    try:
+        photos = await bot.get_user_profile_photos(user_id, limit=1)
+        if photos.total_count > 0 and photos.photos:
+            largest = photos.photos[0][-1]
+            buf = io.BytesIO()
+            await bot.download(largest.file_id, destination=buf)
+            return buf.getvalue()
+    except Exception:
+        pass
+    return None
+
+
+async def _send_watchlist_card(bot, chat_id: int, user) -> None:
+    movies = await get_user_watchlist(user.id)
+    count = len(movies)
+    avg = round(sum(int(m.get("stars") or 0) for m in movies) / count, 1) if count else 0.0
+    dp_bytes = await _download_user_dp(bot, user.id)
+
+    gif_bytes = await asyncio.to_thread(
+        build_watchlist_gif,
+        user.full_name or "Cinephile",
+        user.id,
+        dp_bytes,
+        user.username,
+        movies,
+    )
+
+    header = (
+        f"<b>🎬 {fmt((user.full_name or 'USER').upper())} · {fmt('WATCHLIST')}</b>\n"
+        f"{DIVIDER}\n"
+        f"<b>◈</b>  {fmt('Total Starred Films')}: <b>{count}</b>   ·   {fmt('Avg')}: <b>{avg} / 4 ★</b>\n\n"
+    )
+    if not movies:
+        body = (
+            f"<blockquote>{fmt('Your Watchlist is empty right now.')}\n"
+            f"{fmt('Search any film with')} <code>/letterboxd movie</code> {fmt('and tap 1–4 stars to add it!')}</blockquote>"
+        )
+        overflow_lines: list[str] = []
+    else:
+        cap_lines: list[str] = []
+        overflow_lines = []
+        for idx, m in enumerate(movies, start=1):
+            st = max(1, min(4, int(m.get("stars") or 1)))
+            star_bar = "★" * st + "☆" * (4 - st)
+            yr = f" ({escape(str(m['year']))})" if m.get("year") and str(m.get("year")) != "N/A" else ""
+            title_txt = escape(str(m.get("title") or "Movie"))
+            lb_url = str(m.get("lb_url") or "")
+            title_html = f'<a href="{escape(lb_url)}">{title_txt}</a>' if lb_url else f"<b>{title_txt}</b>"
+            plot = str(m.get("plot") or m.get("genre") or "").strip()
+            snippet = f"\n   <i>{escape(plot[:78] + ('…' if len(plot) > 78 else ''))}</i>" if plot else ""
+            entry = f"<b>{idx}.</b> {title_html}{yr}  <b>{star_bar}</b>{snippet}"
+            if len(header) + len("\n".join(cap_lines + [entry])) <= 940 and idx <= 6:
+                cap_lines.append(entry)
+            else:
+                overflow_lines.append(entry)
+        body = "\n".join(cap_lines)
+
+    caption = (header + body)[:1020]
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"↻  {fmt('Refresh')}", callback_data="wl:open"),
+                InlineKeyboardButton(text=f"←  {fmt('Start')}", callback_data="menu:home"),
+            ]
+        ]
+    )
+    await bot.send_animation(
+        chat_id=chat_id,
+        animation=BufferedInputFile(gif_bytes, filename=f"watchlist_{user.id}.gif"),
+        caption=caption,
+        reply_markup=kb,
+    )
+    if overflow_lines:
+        extra = "\n".join(overflow_lines[:15])
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"<b>◈ {fmt('MORE RATED FILMS')}</b>\n{DIVIDER}\n{extra}",
+            disable_web_page_preview=True,
+        )
+
+
+@router.message(Command("watchlist", "wl"))
+async def cmd_watchlist(message: Message) -> None:
+    if not message.from_user:
+        return
+    status = await message.answer(f"<i>{fmt('Rendering your animated Watchlist card...')}</i>")
+    try:
+        await _send_watchlist_card(message.bot, message.chat.id, message.from_user)
+        await status.delete()
+    except Exception as exc:
+        await status.edit_text(f"Could not render watchlist card: <code>{escape(str(exc))}</code>")
+
+
+@router.callback_query(F.data == "wl:open")
+async def cb_open_watchlist(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        await callback.answer()
+        return
+    await callback.answer("Rendering your animated Watchlist...")
+    await _send_watchlist_card(callback.bot, callback.message.chat.id, callback.from_user)
 
 
 @router.message(Command("setannouncement"))
