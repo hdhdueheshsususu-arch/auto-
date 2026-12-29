@@ -3,7 +3,9 @@ import math
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from config import BOT_DP_PATH, BOT_USERNAME, BRAND_NAME
+from config import BOT_DP_PATH, BOT_USERNAME, BRAND_NAME, BRAND_SUBTITLE
+
+_WELCOME_GIF_CACHE: bytes | None = None
 
 
 def _load_font(size: int, bold: bool = False):
@@ -632,3 +634,109 @@ def build_watchlist_gif(
         optimize=True,
     )
     return buf.getvalue()
+
+
+def build_welcome_gif() -> bytes:
+    """Ultra-luxury HD 960x540 animated Welcome/Broadcast banner with Versora's official Identity DP (cached)."""
+    global _WELCOME_GIF_CACHE
+    if _WELCOME_GIF_CACHE is not None:
+        return _WELCOME_GIF_CACHE
+
+    W, H = 960, 540
+    FRAMES = 28
+    DP_SIZE = 116
+    DP_CX, DP_CY = W // 2, 132
+
+    brand_dp = _load_brand_dp(DP_SIZE)
+    kicker_font = _load_font(17, bold=True)
+    title_text = (BRAND_NAME.strip() or "VERSORA").upper()
+    title_size = 76 if len(title_text) <= 8 else (64 if len(title_text) <= 11 else 52)
+    title_font = _load_font(title_size, bold=True)
+    sub_font = _load_font(20, bold=False)
+    sig_font = _load_font(15, bold=True)
+
+    gold = (212, 175, 110, 255)
+    gold_light = (248, 229, 185, 255)
+    ivory = (246, 240, 228, 232)
+
+    backdrop_rgb = _make_radial_backdrop(W, H, DP_CX, DP_CY + 60)
+    aura = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aura)
+    ad.ellipse((DP_CX - 110, DP_CY - 110, DP_CX + 110, DP_CY + 110), fill=(212, 175, 110, 78))
+    aura = aura.filter(ImageFilter.GaussianBlur(28))
+
+    sub_text = (BRAND_SUBTITLE.strip() or "All-in-One Group Management Suite")[:56]
+    sig = f"OFFICIAL  ·  @{(BOT_USERNAME or 'multivoxbot').lstrip('@')}   |   MOVIES  ·  LETTERBOXD  ·  WATCHLIST"
+    frames: list[Image.Image] = []
+
+    for i in range(FRAMES):
+        t = i / FRAMES
+        angle = 360.0 * t
+        rad = math.radians(angle)
+
+        base = backdrop_rgb.convert("RGBA")
+        base = Image.alpha_composite(base, aura)
+        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        _draw_lux_frame(draw, W, H)
+
+        # Diagonal soft champagne light sweep
+        sweep_x = int(-260 + (W + 520) * ((t * 1.1) % 1.0))
+        draw.polygon(
+            [(sweep_x, 0), (sweep_x + 125, 0), (sweep_x - 140, H), (sweep_x - 265, H)],
+            fill=(248, 229, 185, 15),
+        )
+
+        # Orbiting metallic rings around Versora Identity DP
+        orbit_r = DP_SIZE // 2 + 16
+        draw.ellipse((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), outline=(212, 175, 110, 62), width=2)
+        draw.arc((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), start=angle, end=angle + 118, fill=gold_light, width=5)
+        draw.arc((DP_CX - orbit_r, DP_CY - orbit_r, DP_CX + orbit_r, DP_CY + orbit_r), start=angle + 180, end=angle + 298, fill=gold, width=5)
+        for offset in (0.0, math.pi):
+            ox = DP_CX + math.cos(rad + offset) * orbit_r
+            oy = DP_CY + math.sin(rad + offset) * orbit_r
+            draw.ellipse((ox - 5, oy - 5, ox + 5, oy + 5), fill=gold_light)
+
+        half_w = int(260 + 34 * math.sin(rad))
+        draw.line((W // 2 - half_w, 260, W // 2 + half_w, 260), fill=gold, width=2)
+        draw.line((W // 2 - half_w, 392, W // 2 + half_w, 392), fill=gold, width=2)
+
+        for k in range(26):
+            px = int((k * 67 + i * 5) % (W - 70) + 35)
+            py = int(((k * 53) - i * 12) % (H - 70) + 35)
+            rr = 2 if k % 3 == 0 else 1
+            draw.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(248, 225, 175, 155))
+
+        frame = Image.alpha_composite(base, overlay)
+        frame.paste(brand_dp, (DP_CX - DP_SIZE // 2, DP_CY - DP_SIZE // 2), brand_dp)
+
+        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        td = ImageDraw.Draw(top)
+        bezel_r = DP_SIZE // 2 + 2
+        td.ellipse((DP_CX - bezel_r, DP_CY - bezel_r, DP_CX + bezel_r, DP_CY + bezel_r), outline=gold_light, width=3)
+
+        for txt, font, y, color in (
+            ("PRIVATE CINEMA & MANAGEMENT", kicker_font, 222, gold),
+            (title_text, title_font, 276, gold_light),
+            (sub_text, sub_font, 408, ivory),
+            (sig, sig_font, 462, (218, 208, 190, 210)),
+        ):
+            bb = td.textbbox((0, 0), txt, font=font)
+            tw = bb[2] - bb[0]
+            td.text(((W - tw) / 2, y), txt, font=font, fill=color)
+
+        frame = Image.alpha_composite(frame, top)
+        frames.append(frame.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT))
+
+    buf = io.BytesIO()
+    frames[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=80,
+        loop=0,
+        optimize=True,
+    )
+    _WELCOME_GIF_CACHE = buf.getvalue()
+    return _WELCOME_GIF_CACHE
