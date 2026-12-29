@@ -81,23 +81,31 @@ def _make_radial_backdrop(W: int, H: int, cx: int, cy: int) -> Image.Image:
 
 
 def _make_monogram_avatar(name: str, size: int) -> Image.Image:
-    """Luxury gold-rimmed metallic monogram medallion when a user has no DP photo."""
-    avatar = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    """Luxury gold-rimmed metallic monogram medallion safe at ANY size (e.g. 24px badge to 240px DP)."""
+    s = max(16, int(size))
+    ss = s * 2
+    avatar = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     draw = ImageDraw.Draw(avatar)
-    draw.ellipse((0, 0, size - 1, size - 1), fill=(26, 20, 14, 255))
-    draw.ellipse((10, 10, size - 11, size - 11), outline=(212, 175, 110, 220), width=4)
-    draw.ellipse((20, 20, size - 21, size - 21), outline=(245, 225, 178, 90), width=2)
+    draw.ellipse((0, 0, ss - 1, ss - 1), fill=(26, 20, 14, 255))
+    pad1 = max(2, int(ss * 0.055))
+    pad2 = max(pad1 + 3, int(ss * 0.115))
+    w1 = max(2, int(ss * 0.03))
+    w2 = max(1, int(ss * 0.015))
+    if ss - pad1 - 1 > pad1:
+        draw.ellipse((pad1, pad1, ss - pad1 - 1, ss - pad1 - 1), outline=(212, 175, 110, 225), width=w1)
+    if ss - pad2 - 1 > pad2:
+        draw.ellipse((pad2, pad2, ss - pad2 - 1, ss - pad2 - 1), outline=(245, 225, 178, 105), width=w2)
     initial = (name.strip() or "V")[0].upper()
-    font = _load_font(int(size * 0.46), bold=True)
+    font = _load_font(max(10, int(ss * 0.46)), bold=True)
     bbox = draw.textbbox((0, 0), initial, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     draw.text(
-        ((size - tw) / 2 - bbox[0], (size - th) / 2 - bbox[1]),
+        ((ss - tw) / 2 - bbox[0], (ss - th) / 2 - bbox[1]),
         initial,
         font=font,
         fill=(245, 225, 178, 255),
     )
-    return avatar
+    return avatar.resize((s, s), Image.Resampling.LANCZOS)
 
 
 def _circle_crop(img: Image.Image, size: int) -> Image.Image:
