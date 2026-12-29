@@ -20,6 +20,7 @@ _client: Any = None
 _db: Any = None
 _users_col: Any = None
 _groups_col: Any = None
+_watchlists_col: Any = None
 
 _FALLBACK_COLLECTIONS = ("users", "user", "members", "col", "subscribers")
 _ID_FIELDS = ("user_id", "id", "tg_id", "telegram_id", "chat_id", "_id")
@@ -67,7 +68,7 @@ async def _pick_users_collection(db) -> Any:
 
 
 async def init_mongo() -> bool:
-    global _client, _db, _users_col, _groups_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col
     if not MONGO_URI:
         logger.info("MONGO_URI not set — using local SQLite only.")
         return False
@@ -120,6 +121,7 @@ async def init_mongo() -> bool:
         _db = None
         _users_col = None
         _groups_col = None
+        _watchlists_col = None
         return False
 
     try:
@@ -159,11 +161,13 @@ async def init_mongo() -> bool:
         _db = db
         _users_col = col
         _groups_col = db["groups"]
+        _watchlists_col = db["watchlists"]
         try:
             est_count = await col.estimated_document_count()
         except Exception:
             est_count = 0
         await _restore_groups_from_mongo()
+        await _restore_watchlists_from_mongo()
         try:
             grp_count = await _groups_col.estimated_document_count()
         except Exception:
@@ -186,6 +190,7 @@ async def init_mongo() -> bool:
         _db = None
         _users_col = None
         _groups_col = None
+        _watchlists_col = None
         return False
 
 
@@ -375,7 +380,7 @@ async def get_mongo_user_ids() -> set[int]:
 
 
 async def close_mongo() -> None:
-    global _client, _db, _users_col, _groups_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col
     if _client is not None:
         try:
             _client.close()
@@ -385,6 +390,7 @@ async def close_mongo() -> None:
     _db = None
     _users_col = None
     _groups_col = None
+    _watchlists_col = None
 
 
 async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
@@ -456,6 +462,43 @@ async def init_db() -> None:
                 chat_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL,
                 PRIMARY KEY (chat_id, message_id)
+            )
+            """
+        )
+
+        # Cached movie lookups for compact <=64-byte Telegram callback_data
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS movie_cache (
+                movie_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                year TEXT,
+                genre TEXT,
+                plot TEXT,
+                poster TEXT,
+                imdb_id TEXT,
+                lb_url TEXT,
+                updated_at INTEGER
+            )
+            """
+        )
+
+        # User personal Watched / Watchlist (synced permanently to MongoDB watchlists)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watchlists (
+                user_id INTEGER NOT NULL,
+                movie_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                year TEXT,
+                genre TEXT,
+                plot TEXT,
+                poster TEXT,
+                imdb_id TEXT,
+                lb_url TEXT,
+                stars INTEGER NOT NULL,
+                rated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, movie_key)
             )
             """
         )
@@ -750,3 +793,197 @@ async def get_stats() -> dict:
             "movies": m[0] if m else 0,
             "queued_deletes": q[0] if q else 0,
         }
+
+
+async def _restore_watchlists_from_mongo() -> None:
+    """Restore users' starred Watchlist entries from MongoDB on startup."""
+    if _watchlists_col is None:
+        return
+    try:
+        rows = []
+        async for doc in _watchlists_col.find({}):
+            uid = doc.get("user_id")
+            mkey = doc.get("movie_key")
+            title = doc.get("title")
+            stars = doc.get("stars")
+            if not uid or not mkey or not title:
+                continue
+            rows.append(
+                (
+                    int(uid),
+                    str(mkey),
+                    str(title),
+                    str(doc.get("year") or "N/A"),
+                    str(doc.get("genre") or "Film"),
+                    str(doc.get("plot") or ""),
+                    str(doc.get("poster") or ""),
+                    str(doc.get("imdb_id") or ""),
+                    str(doc.get("lb_url") or ""),
+                    max(1, min(4, int(stars or 1))),
+                    int(doc.get("rated_at") or int(time.time())),
+                )
+            )
+        if rows:
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.executemany(
+                    """
+                    INSERT OR REPLACE INTO watchlists (
+                        user_id, movie_key, title, year, genre, plot, poster,
+                        imdb_id, lb_url, stars, rated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Restore watchlists from Mongo skipped: %s", exc)
+
+
+async def cache_movie(movie: dict) -> str:
+    """Cache searched movie metadata so star-button callback_data stays tiny (< 24 bytes)."""
+    import hashlib
+
+    raw_id = str(movie.get("imdb_id") or "").strip()
+    if raw_id.startswith("tt"):
+        movie_key = raw_id
+    else:
+        sig = f"{movie.get('title', '')}|{movie.get('year', '')}".lower().encode("utf-8", "ignore")
+        movie_key = "m_" + hashlib.md5(sig).hexdigest()[:10]
+
+    lb_url = str(movie.get("lb_url") or "").strip()
+    if not lb_url:
+        if raw_id.startswith("tt"):
+            lb_url = f"https://letterboxd.com/imdb/{raw_id}/"
+        else:
+            from urllib.parse import quote
+            lb_url = f"https://letterboxd.com/search/{quote(str(movie.get('title') or ''))}/"
+
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO movie_cache (
+                movie_key, title, year, genre, plot, poster, imdb_id, lb_url, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                movie_key,
+                str(movie.get("title") or "Movie"),
+                str(movie.get("year") or "N/A"),
+                str(movie.get("genre") or "Film"),
+                str(movie.get("plot") or ""),
+                str(movie.get("poster") or ""),
+                raw_id,
+                lb_url,
+                int(time.time()),
+            ),
+        )
+        await db.commit()
+    return movie_key
+
+
+async def get_cached_movie(movie_key: str) -> dict | None:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM movie_cache WHERE movie_key = ?", (movie_key,))
+        row = await cur.fetchone()
+        if row:
+            return dict(row)
+        # Fallback: maybe already saved in watchlists table
+        cur2 = await db.execute("SELECT * FROM watchlists WHERE movie_key = ? LIMIT 1", (movie_key,))
+        row2 = await cur2.fetchone()
+        return dict(row2) if row2 else None
+
+
+async def get_user_movie_rating(user_id: int, movie_key: str) -> int:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cur = await db.execute(
+            "SELECT stars FROM watchlists WHERE user_id = ? AND movie_key = ?",
+            (int(user_id), str(movie_key)),
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+
+async def save_watchlist_entry(user_id: int, movie: dict, stars: int) -> int:
+    """Save or update a movie in the user's Watched / Watchlist (SQLite + MongoDB)."""
+    stars_clamped = max(1, min(4, int(stars)))
+    movie_key = str(movie.get("movie_key") or "").strip()
+    if not movie_key:
+        movie_key = await cache_movie(movie)
+    now = int(time.time())
+    payload = {
+        "user_id": int(user_id),
+        "movie_key": movie_key,
+        "title": str(movie.get("title") or "Movie"),
+        "year": str(movie.get("year") or "N/A"),
+        "genre": str(movie.get("genre") or "Film"),
+        "plot": str(movie.get("plot") or ""),
+        "poster": str(movie.get("poster") or ""),
+        "imdb_id": str(movie.get("imdb_id") or ""),
+        "lb_url": str(movie.get("lb_url") or ""),
+        "stars": stars_clamped,
+        "rated_at": now,
+    }
+
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO watchlists (
+                user_id, movie_key, title, year, genre, plot, poster,
+                imdb_id, lb_url, stars, rated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload["user_id"],
+                payload["movie_key"],
+                payload["title"],
+                payload["year"],
+                payload["genre"],
+                payload["plot"],
+                payload["poster"],
+                payload["imdb_id"],
+                payload["lb_url"],
+                payload["stars"],
+                payload["rated_at"],
+            ),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT COUNT(*) FROM watchlists WHERE user_id = ?", (int(user_id),))
+        row = await cur.fetchone()
+        total = int(row[0]) if row else 1
+
+    if _watchlists_col is not None:
+        try:
+            await _watchlists_col.update_one(
+                {"user_id": payload["user_id"], "movie_key": payload["movie_key"]},
+                {"$set": payload},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("Sync watchlist to Mongo skipped: %s", exc)
+
+    return total
+
+
+async def get_user_watchlist(user_id: int) -> list[dict]:
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM watchlists WHERE user_id = ? ORDER BY rated_at DESC",
+            (int(user_id),),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+    if rows:
+        return rows
+    # If SQLite was wiped on redeploy, pull live from MongoDB
+    if _watchlists_col is not None:
+        try:
+            docs = []
+            async for doc in _watchlists_col.find({"user_id": int(user_id)}).sort("rated_at", -1):
+                doc.pop("_id", None)
+                docs.append(doc)
+            if docs:
+                return docs
+        except Exception as exc:
+            logger.debug("Fetch watchlist from Mongo skipped: %s", exc)
+    return []
