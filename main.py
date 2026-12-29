@@ -1,11 +1,77 @@
 import asyncio
+import importlib.util
 import logging
 import sys
+import types
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
+
+
+def _ensure_local_packages() -> None:
+    """Resolve database/, handlers/, and utils/ even if flat, wrong-cased, or nested one folder deep."""
+    expected = {
+        "database": ["db.py"],
+        "utils": ["fonts.py", "dp_banner.py", "imdb.py", "scheduler.py"],
+        "handlers": ["start.py", "settings.py", "admin.py"],
+    }
+
+    # Check if all 3 packages live inside a single nested subfolder (e.g. versora-bot/)
+    for child in BASE_DIR.iterdir():
+        if child.is_dir() and (child / "handlers" / "start.py").exists() and (child / "database" / "db.py").exists():
+            if str(child) not in sys.path:
+                sys.path.insert(0, str(child))
+            return
+
+    missing: list[str] = []
+    for pkg_name, files in expected.items():
+        pkg_dir = BASE_DIR / pkg_name
+        if pkg_dir.is_dir() and all((pkg_dir / f).exists() for f in files):
+            continue
+
+        # Wrong-cased folder match (e.g. Handlers/, Utils/, Database/)
+        alt_dir = next(
+            (c for c in BASE_DIR.iterdir() if c.is_dir() and c.name.lower() == pkg_name),
+            None,
+        )
+        if alt_dir and all((alt_dir / f).exists() for f in files):
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = [str(alt_dir)]
+            sys.modules[pkg_name] = pkg
+            continue
+
+        # Flat files placed directly in repo root next to main.py
+        if all((BASE_DIR / f).exists() for f in files):
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = [str(BASE_DIR)]
+            sys.modules[pkg_name] = pkg
+            for f in files:
+                mod_short = f[:-3]
+                full_mod = f"{pkg_name}.{mod_short}"
+                spec = importlib.util.spec_from_file_location(full_mod, BASE_DIR / f)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[full_mod] = mod
+                    spec.loader.exec_module(mod)
+                    setattr(pkg, mod_short, mod)
+            continue
+
+        for f in files:
+            if not (pkg_dir / f).exists() and not (BASE_DIR / f).exists():
+                missing.append(f"{pkg_name}/{f}")
+
+    if missing:
+        found = sorted(p.name + ("/" if p.is_dir() else "") for p in BASE_DIR.iterdir())
+        raise ModuleNotFoundError(
+            f"Missing bot files: {missing}. "
+            f"Files currently in {BASE_DIR}: {found}. "
+            f"Upload all missing files into their folders on GitHub."
+        )
+
+
+_ensure_local_packages()
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
