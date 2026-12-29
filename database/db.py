@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import time
@@ -66,7 +67,7 @@ async def _pick_users_collection(db) -> Any:
 
 
 async def init_mongo() -> bool:
-    global _client, _db, _users_col
+    global _client, _db, _users_col, _groups_col
     if not MONGO_URI:
         logger.info("MONGO_URI not set — using local SQLite only.")
         return False
@@ -74,18 +75,54 @@ async def init_mongo() -> bool:
     try:
         from motor.motor_asyncio import AsyncIOMotorClient
     except ImportError:
-        logger.warning("motor package missing — run: pip install motor dnspython")
+        logger.warning("motor package missing — run: pip install motor dnspython certifi")
+        return False
+
+    client_kwargs: dict[str, Any] = {
+        "serverSelectionTimeoutMS": 20000,
+        "connectTimeoutMS": 20000,
+        "socketTimeoutMS": 20000,
+        "retryWrites": True,
+    }
+    try:
+        import certifi
+        client_kwargs["tlsCAFile"] = certifi.where()
+    except ImportError:
+        pass
+
+    client = None
+    last_exc: Exception | None = None
+    for attempt in (1, 2):
+        try:
+            client = AsyncIOMotorClient(MONGO_URI, **client_kwargs)
+            await client.admin.command("ping")
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                client = None
+            if attempt == 1:
+                logger.warning("MongoDB ping attempt 1 timed out — retrying in 3s...")
+                await asyncio.sleep(3)
+
+    if last_exc is not None or client is None:
+        logger.warning(
+            "MongoDB connection failed (falling back to SQLite): %s — "
+            "Check Atlas Cluster status (Resume if Paused) and Network Access 0.0.0.0/0 Active.",
+            last_exc,
+        )
+        _client = None
+        _db = None
+        _users_col = None
+        _groups_col = None
         return False
 
     try:
-        client_kwargs: dict[str, Any] = {"serverSelectionTimeoutMS": 10000}
-        try:
-            import certifi
-            client_kwargs["tlsCAFile"] = certifi.where()
-        except ImportError:
-            pass
-        client = AsyncIOMotorClient(MONGO_URI, **client_kwargs)
-        await client.admin.command("ping")
 
         db = None
         if MONGO_DB_NAME:
@@ -338,7 +375,7 @@ async def get_mongo_user_ids() -> set[int]:
 
 
 async def close_mongo() -> None:
-    global _client, _db, _users_col
+    global _client, _db, _users_col, _groups_col
     if _client is not None:
         try:
             _client.close()
@@ -347,6 +384,7 @@ async def close_mongo() -> None:
     _client = None
     _db = None
     _users_col = None
+    _groups_col = None
 
 
 async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
