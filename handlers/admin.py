@@ -18,17 +18,20 @@ from database.db import (
     get_cached_movie,
     get_stats,
     get_user_movie_rating,
+    get_user_nextwatch,
     get_user_watchlist,
     import_user_ids_bulk,
     init_mongo,
+    is_in_nextwatch,
     list_mongo_collections,
     protect_message,
     save_watchlist_entry,
+    toggle_nextwatch_entry,
     track_message,
     update_group_field,
 )
 from handlers.settings import _is_admin, open_group_selector
-from utils.dp_banner import build_watchlist_gif
+from utils.dp_banner import build_nextwatch_gif, build_watchlist_gif
 from utils.fonts import DIVIDER, announcement_keyboard, announcement_text, fmt
 from utils.imdb import (
     build_movie_keyboard,
@@ -44,7 +47,8 @@ router = Router()
 async def _send_movie_result(message: Message, status: Message, movie: dict) -> None:
     movie_key = await cache_movie(movie)
     existing_stars = await get_user_movie_rating(message.from_user.id, movie_key) if message.from_user else 0
-    caption, kb = format_movie_card(movie, movie_key=movie_key, selected_stars=existing_stars)
+    queued = await is_in_nextwatch(message.from_user.id, movie_key) if message.from_user else False
+    caption, kb = format_movie_card(movie, movie_key=movie_key, selected_stars=existing_stars, in_nextwatch=queued)
     if movie.get("poster"):
         try:
             await status.delete()
@@ -55,7 +59,7 @@ async def _send_movie_result(message: Message, status: Message, movie: dict) -> 
     await status.edit_text(caption, reply_markup=kb)
 
 
-@router.message(Command("imdb"))
+@router.message(Command("imdb", ignore_case=True))
 async def cmd_imdb(message: Message, command: CommandObject) -> None:
     query = (command.args or "").strip()
     if not query:
@@ -69,7 +73,7 @@ async def cmd_imdb(message: Message, command: CommandObject) -> None:
     await _send_movie_result(message, status, movie)
 
 
-@router.message(Command("letterboxd", "lb"))
+@router.message(Command("letterboxd", "lb", ignore_case=True))
 async def cmd_letterboxd(message: Message, command: CommandObject) -> None:
     raw = (command.args or "").strip()
     if not raw:
@@ -144,7 +148,8 @@ async def cb_rate_movie(callback: CallbackQuery) -> None:
         return
 
     total = await save_watchlist_entry(callback.from_user.id, movie, stars)
-    new_kb = build_movie_keyboard(movie, movie_key=movie_key, selected_stars=stars)
+    queued = await is_in_nextwatch(callback.from_user.id, movie_key)
+    new_kb = build_movie_keyboard(movie, movie_key=movie_key, selected_stars=stars, in_nextwatch=queued)
     try:
         await callback.message.edit_reply_markup(reply_markup=new_kb)
     except Exception:
@@ -153,6 +158,45 @@ async def cb_rate_movie(callback: CallbackQuery) -> None:
         f"{'★' * stars}{'☆' * (4 - stars)} Added \"{movie['title'][:32]}\" to your Watchlist! (Total: {total})",
         show_alert=False,
     )
+
+
+@router.callback_query(F.data.startswith("nw:t:"))
+async def cb_toggle_nextwatch(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.data:
+        await callback.answer()
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer("Invalid button.", show_alert=True)
+        return
+    movie_key = parts[2]
+    movie = await get_cached_movie(movie_key)
+    if not movie:
+        await callback.answer("Movie expired — search again with /letterboxd or /imdb.", show_alert=True)
+        return
+
+    saved_now, total = await toggle_nextwatch_entry(callback.from_user.id, movie)
+    existing_stars = await get_user_movie_rating(callback.from_user.id, movie_key)
+    new_kb = build_movie_keyboard(
+        movie,
+        movie_key=movie_key,
+        selected_stars=existing_stars,
+        in_nextwatch=saved_now,
+    )
+    try:
+        await callback.message.edit_reply_markup(reply_markup=new_kb)
+    except Exception:
+        pass
+    if saved_now:
+        await callback.answer(
+            f"🕒 Added \"{movie['title'][:32]}\" to /Nextwatch! (Total: {total})",
+            show_alert=False,
+        )
+    else:
+        await callback.answer(
+            f"Removed \"{movie['title'][:32]}\" from /Nextwatch. (Total: {total})",
+            show_alert=False,
+        )
 
 
 async def _download_user_dp(bot, user_id: int) -> bytes | None:
@@ -237,7 +281,7 @@ async def _send_watchlist_card(bot, chat_id: int, user) -> None:
         )
 
 
-@router.message(Command("watchlist", "wl"))
+@router.message(Command("watchlist", "wl", ignore_case=True))
 async def cmd_watchlist(message: Message) -> None:
     if not message.from_user:
         return
@@ -256,6 +300,97 @@ async def cb_open_watchlist(callback: CallbackQuery) -> None:
         return
     await callback.answer("Rendering your animated Watchlist...")
     await _send_watchlist_card(callback.bot, callback.message.chat.id, callback.from_user)
+
+
+async def _send_nextwatch_card(bot, chat_id: int, user) -> None:
+    movies = await get_user_nextwatch(user.id)
+    count = len(movies)
+    dp_bytes = await _download_user_dp(bot, user.id)
+
+    gif_bytes = await asyncio.to_thread(
+        build_nextwatch_gif,
+        user.full_name or "Cinephile",
+        user.id,
+        dp_bytes,
+        user.username,
+        movies,
+    )
+
+    header = (
+        f"<b>🕒 {fmt((user.full_name or 'USER').upper())} · {fmt('NEXT WATCH')}</b>\n"
+        f"{DIVIDER}\n"
+        f"<b>◈</b>  {fmt('Total Movies To Watch')}: <b>{count}</b>\n\n"
+    )
+    if not movies:
+        body = (
+            f"<blockquote>{fmt('Your Next Watch list is empty right now.')}\n"
+            f"{fmt('Search any movie with')} <code>/letterboxd</code> {fmt('or')} <code>/imdb</code> "
+            f"{fmt('and tap')} <b>🕒 Watch Later</b> {fmt('to add it!')}</blockquote>"
+        )
+        overflow_lines: list[str] = []
+    else:
+        cap_lines: list[str] = []
+        overflow_lines = []
+        for idx, m in enumerate(movies, start=1):
+            yr = f" ({escape(str(m['year']))})" if m.get("year") and str(m.get("year")) != "N/A" else ""
+            title_txt = escape(str(m.get("title") or "Movie"))
+            lb_url = str(m.get("lb_url") or "")
+            title_html = f'<a href="{escape(lb_url)}">{title_txt}</a>' if lb_url else f"<b>{title_txt}</b>"
+            plot = str(m.get("plot") or m.get("genre") or "").strip()
+            snippet = f"\n   <i>{escape(plot[:82] + ('…' if len(plot) > 82 else ''))}</i>" if plot else ""
+            entry = f"<b>{idx}.</b> 🕒 {title_html}{yr}{snippet}"
+            if len(header) + len("\n".join(cap_lines + [entry])) <= 940 and idx <= 6:
+                cap_lines.append(entry)
+            else:
+                overflow_lines.append(entry)
+        body = "\n".join(cap_lines)
+
+    caption = (header + body)[:1020]
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"↻  {fmt('Refresh')}", callback_data="nw:open"),
+                InlineKeyboardButton(text=f"🎬  {fmt('Watchlist')}", callback_data="wl:open"),
+            ],
+            [
+                InlineKeyboardButton(text=f"←  {fmt('Start')}", callback_data="menu:home"),
+            ],
+        ]
+    )
+    await bot.send_animation(
+        chat_id=chat_id,
+        animation=BufferedInputFile(gif_bytes, filename=f"nextwatch_{user.id}.gif"),
+        caption=caption,
+        reply_markup=kb,
+    )
+    if overflow_lines:
+        extra = "\n".join(overflow_lines[:18])
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"<b>🕒 {fmt('MORE ON YOUR NEXT WATCH LIST')}</b>\n{DIVIDER}\n{extra}",
+            disable_web_page_preview=True,
+        )
+
+
+@router.message(Command("nextwatch", "nw", ignore_case=True))
+async def cmd_nextwatch(message: Message) -> None:
+    if not message.from_user:
+        return
+    status = await message.answer(f"<i>{fmt('Rendering your animated Next Watch card...')}</i>")
+    try:
+        await _send_nextwatch_card(message.bot, message.chat.id, message.from_user)
+        await status.delete()
+    except Exception as exc:
+        await status.edit_text(f"Could not render Next Watch card: <code>{escape(str(exc))}</code>")
+
+
+@router.callback_query(F.data == "nw:open")
+async def cb_open_nextwatch(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        await callback.answer()
+        return
+    await callback.answer("Rendering your animated Next Watch card...")
+    await _send_nextwatch_card(callback.bot, callback.message.chat.id, callback.from_user)
 
 
 @router.message(Command("setannouncement"))
