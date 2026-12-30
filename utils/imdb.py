@@ -86,6 +86,8 @@ async def _fetch_omdb(session: aiohttp.ClientSession, query: str) -> dict | None
             "runtime": data.get("Runtime", "N/A"),
             "cast": data.get("Actors", "N/A"),
             "plot": data.get("Plot", ""),
+            "language": data.get("Language", ""),
+            "country": data.get("Country", ""),
             "imdb_id": imdb_id,
             "lb_url": f"https://letterboxd.com/imdb/{imdb_id}/" if imdb_id.startswith("tt") else f"https://letterboxd.com/search/{quote(data.get('Title', query))}/",
             "poster": data.get("Poster") if str(data.get("Poster", "")).startswith("http") else None,
