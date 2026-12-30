@@ -816,11 +816,19 @@ async def cmd_set_channel(message: Message, command: CommandObject) -> None:
         save_val = f"@{chat.username}" if getattr(chat, "username", None) else str(chat.id)
         await set_bot_setting("updates_channel_id", save_val)
         await set_bot_setting("autopost_enabled", "1")
-        await message.answer(
+        status_msg = await message.answer(
             f"✅ <b>{fmt('UPDATES CHANNEL CONNECTED')}</b>\n"
             f"Channel: <b>{escape(chat.title or save_val)}</b> (<code>{escape(save_val)}</code>)\n"
-            f"Auto-Post: <b>ON</b>\n\n"
-            f"<i>Run /ottcheck to post fresh OTT releases right now!</i>"
+            f"Auto-Post: <b>ON</b> (every 2 min · Movies, OTT, Teasers, Trailers, Songs, Albums & Rumours)\n\n"
+            f"<i>Posting first live batch right now...</i>"
+        )
+        from utils.releases import post_new_updates_to_channel
+        _, post_res = await post_new_updates_to_channel(message.bot, force=True, max_posts=6)
+        await status_msg.edit_text(
+            f"✅ <b>{fmt('UPDATES CHANNEL CONNECTED')}</b>\n"
+            f"Channel: <b>{escape(chat.title or save_val)}</b> (<code>{escape(save_val)}</code>)\n"
+            f"Auto-Post: <b>ON</b> (every 2 min · ⚠️ RUMOUR / ✅ CONFIRMED labels)\n"
+            f"First batch: <i>{escape(post_res)}</i>"
         )
     except Exception as exc:
         await message.answer(f"Could not connect channel: <code>{escape(str(exc))}</code>")
