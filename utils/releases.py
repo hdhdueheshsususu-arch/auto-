@@ -7,7 +7,24 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from html import escape, unescape
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+from zoneinfo import ZoneInfo
+
+try:
+    _IST_TZ = ZoneInfo("Asia/Kolkata")
+except Exception:
+    _IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+
+def _ist_now() -> datetime.datetime:
+    """Dynamic current timestamp in Asia/Kolkata (never hardcoded)."""
+    return datetime.datetime.now(tz=_IST_TZ)
+
+
+def _ist_today() -> datetime.date:
+    """Dynamic current calendar date in Asia/Kolkata (never UTC or hardcoded)."""
+    return _ist_now().date()
+
 
 import aiohttp
 from aiogram import Bot
@@ -182,12 +199,53 @@ _CONFIRMED_STRONG_RE = re.compile(
 )
 
 _POSTPONED_RE = re.compile(
-    r"\b(postponed?|delay(?:ed|s)?|pushed\s+back|reschedul(?:ed|e|es)|deferred|put\s+on\s+hold|release\s+(?:shifted|pushed|moved|deferred)|new\s+release\s+date|revised\s+release\s+date|moved\s+to|shifted\s+to|stalled|indefinitely\s+delayed)\b",
+    r"\b(postponed?|delay(?:ed|s)?|pushed\s+back|reschedul(?:ed|e|es)|deferred|put\s+on\s+hold|release\s+(?:shifted|pushed|moved|deferred)|moved\s+from\s+.+?\s+to|shifted\s+from\s+.+?\s+to|indefinitely\s+(?:delayed|postponed))\b",
+    re.IGNORECASE,
+)
+
+# Postponement rumours/speculation MUST NEVER be classified as POSTPONED!
+_POSTPONEMENT_RUMOUR_RE = re.compile(
+    r"\b("
+    r"(?:likely|expected|rumou?red|reportedly|might|may|could)\s+(?:to\s+)?be\s+(?:postponed|delayed|pushed\s+back|deferred|rescheduled)|"
+    r"postponement\s+rumou?rs?|delay\s+rumou?rs?|speculat\w*\s+(?:of|about|over)\s+(?:a\s+)?(?:delay|postponement)|"
+    r"buzz\s+(?:around|about|over)\s+(?:a\s+)?(?:delay|postponement)|"
+    r"talks?\s+of\s+(?:delaying|postponing|pushing\s+back)|"
+    r"likely\s+(?:postponement|delay)|no\s+official\s+(?:word|confirmation)\s+on\s+(?:postponement|delay)|"
+    r"may\s+(?:skip|miss)\s+(?:its\s+)?release|rumou?rs?\s+of\s+(?:delay|postponement)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Explicit verified postponement evidence (must show actual delay/shift, not generic "new release date")
+_VERIFIED_POSTPONED_RE = re.compile(
+    r"\b("
+    r"(?:officially\s+)?postponed(?:\s+(?:from|to|indefinitely|again|due\s+to|until|to\s+a))?|"
+    r"official\s+postponement|"
+    r"(?:release|movie|film|series|ott\s+release|event|launch|audio\s+launch|teaser|trailer|song|album)\s+(?:is\s+|has\s+been\s+|gets?\s+)?(?:postponed|delayed|deferred|pushed\s+back|rescheduled|shifted|moved)|"
+    r"(?:delayed|deferred|pushed\s+back|rescheduled)\s+(?:from|to|indefinitely|again|due\s+to|until)|"
+    r"(?:moved|shifted|pushed)\s+from\s+[^.;|]{2,28}?\s+to\s+[^.;|]{2,28}|"
+    r"put\s+on\s+hold|indefinitely\s+(?:delayed|postponed)|delayed\s+release"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Cancelled / shelved / scrapped items MUST be blocked completely (unless explicitly negated).
+_CANCELLED_RE = re.compile(
+    r"\b("
+    r"cancell?ed|shelved|scrapped|called\s+off|permanently\s+halted|indefinitely\s+halted|"
+    r"project\s+dropped|movie\s+dropped|film\s+dropped|event\s+dropped|show\s+dropped|"
+    r"production\s+cancelled|release\s+cancelled|launch\s+cancelled|ott\s+deal\s+cancelled"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CANCELLED_NEGATION_RE = re.compile(
+    r"\b(not\s+cancell?ed|isn'?t\s+cancell?ed|never\s+cancell?ed|not\s+shelved|isn'?t\s+shelved|not\s+scrapped|not\s+dropped|dismiss(?:es|ed)\s+(?:cancellation|shelving)|denies?\s+(?:cancellation|shelving|rumou?rs?\s+of\s+being\s+shelved))\b",
     re.IGNORECASE,
 )
 
 _PENDING_RE = re.compile(
-    r"\b(pending\s+release|release\s+(?:is\s+)?pending|still\s+pending|yet\s+to\s+release|yet\s+to\s+hit\s+theatr(?:e|es)|no\s+release\s+date|release\s+date\s+(?:tba|not\s+announced|awaited|pending|still\s+awaited)|long[-\s]?delayed|unreleased|shelved|stuck\s+in\s+(?:post[-\s]?production|censor|limbo)|overdue\s+release|awaiting\s+(?:theatrical\s+)?release|censor\s+pending)\b",
+    r"\b(pending\s+release|release\s+(?:is\s+)?pending|still\s+pending|yet\s+to\s+release|yet\s+to\s+hit\s+theatr(?:e|es)|no\s+release\s+date|release\s+date\s+(?:tba|not\s+announced|awaited|pending|still\s+awaited)|long[-\s]?delayed|unreleased|stuck\s+in\s+(?:post[-\s]?production|censor|limbo)|overdue\s+release|awaiting\s+(?:theatrical\s+)?release|censor\s+pending)\b",
     re.IGNORECASE,
 )
 
@@ -536,14 +594,73 @@ _PROMOTIONS_RE = re.compile(
 )
 
 
+def _is_cancelled_text(text: str) -> bool:
+    """Return True if project/release/event is cancelled, shelved, or scrapped (unless negated)."""
+    t = text or ""
+    if not _CANCELLED_RE.search(t):
+        return False
+    if _CANCELLED_NEGATION_RE.search(t):
+        return False
+    return True
+
+
+def _extract_postponement_evidence(text: str) -> tuple[bool, str, str]:
+    """Verify explicit postponement evidence and extract (verified, original_date, new_date).
+    Rumours, speculation, or generic 'new release date' alone NEVER pass as verified postponement."""
+    t = text or ""
+    if not t:
+        return False, "", ""
+    if _POSTPONEMENT_RUMOUR_RE.search(t):
+        return False, "", ""
+    if not _VERIFIED_POSTPONED_RE.search(t):
+        return False, "", ""
+    date_tok = r"(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+20\d{2})?|(?:early|mid|late)\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+20\d{2})?|20[2-3]\d)"
+    orig_dt = ""
+    new_dt = ""
+    m_pair = re.search(
+        rf"\b(?:postponed|delayed|pushed\s+back|rescheduled|moved|shifted|deferred)\s+from\s+({date_tok})\s+to\s+({date_tok})\b",
+        t,
+        re.IGNORECASE,
+    )
+    if m_pair:
+        orig_dt = m_pair.group(1).strip().title()
+        new_dt = m_pair.group(2).strip().title()
+    else:
+        m_to = re.search(
+            rf"\b(?:postponed|delayed|pushed\s+back|rescheduled|moved|shifted|deferred)\s+(?:to|until)\s+({date_tok})\b",
+            t,
+            re.IGNORECASE,
+        )
+        if m_to:
+            new_dt = m_to.group(1).strip().title()
+        m_from = re.search(
+            rf"\b(?:postponed|delayed|pushed\s+back|rescheduled|moved|shifted|deferred)\s+from\s+({date_tok})\b",
+            t,
+            re.IGNORECASE,
+        )
+        if m_from and not orig_dt:
+            orig_dt = m_from.group(1).strip().title()
+    # Guard: if explicit 'new date' is clearly in the past, reject postponement verification
+    if new_dt:
+        parsed_new, _ = _infer_date_with_year(new_dt, t)
+        if parsed_new and parsed_new < _ist_today():
+            return False, orig_dt, new_dt
+    return True, orig_dt, new_dt
+
+
 def _classify_global_state(
     is_postponed: bool,
     rel_date: str,
     conf_tier: str,
     text: str = "",
 ) -> str:
-    """Global 3-state rule for ALL categories: 'postponed', 'pending', or 'upcoming'."""
-    if is_postponed or bool(_POSTPONED_RE.search(text or "")):
+    """Global 3-state rule for ALL categories: 'postponed', 'pending', or 'upcoming'.
+    STRICT: Only verified postponement (not rumours or generic 'new release date') becomes 'postponed'."""
+    t = text or ""
+    if _POSTPONEMENT_RUMOUR_RE.search(t):
+        return "pending"
+    ev_ok, _, _ = _extract_postponement_evidence(t)
+    if ev_ok or (is_postponed and not _POSTPONEMENT_RUMOUR_RE.search(t) and _VERIFIED_POSTPONED_RE.search(t)):
         return "postponed"
     if _has_confirmed_date(rel_date) and conf_tier not in ("rumour", "discussion", "plan", "report"):
         return "upcoming"
@@ -565,7 +682,12 @@ def _resolve_update_status(
     is_ott = (cat == "ott") or has_ott_plat or bool(_OTT_CONFIRMED_RE.search(text or "")) or bool(item.get("ott_status"))
     conf_tier, _ = _detect_confirmation_tier(text, cat)
     is_rumour = bool(item.get("is_rumour")) or (conf_tier in ("rumour", "discussion", "plan", "report"))
-    is_postponed = bool(item.get("is_postponed")) or (cat == "postponed") or bool(_POSTPONED_RE.search(text or ""))
+    t = text or ""
+    if _POSTPONEMENT_RUMOUR_RE.search(t):
+        is_postponed = False
+    else:
+        ev_ok, _, _ = _extract_postponement_evidence(t)
+        is_postponed = ev_ok or (bool(item.get("is_postponed")) and bool(_VERIFIED_POSTPONED_RE.search(t)))
     has_date = _has_confirmed_date(rel_date or str(item.get("release_date") or ""))
     if is_postponed:
         is_pending = False
@@ -587,8 +709,8 @@ _ALREADY_DONE_OR_RELEASED_RE = re.compile(
     r"teaser\s+out\s+now|trailer\s+out\s+now|official\s+(?:teaser|trailer|song|video)\s+(?:is\s+)?out(?:\s+now)?|watch\s+now|dropped\s+now|"
     r"shooting\s+completed|wraps?\s+(?:up\s+)?(?:shoot|filming)|filming\s+wraps?|wrapped\s+up|pack\s+up|"
     r"(?:first|1st|second|2nd|third|3rd|final)?\s*schedule\s+(?:completed|wrapped)|"
-    r"(?:was\s+|were\s+)?held\s+(?:yesterday|last\s+night|on)|took\s+place|concluded|winners?\s+announced|"
-    r"event\s+highlights?|key\s+highlights?|best\s+moments?|(?:event\s+)?(?:photos?|pics?|pictures?|clips?)\s+(?:out|released|viral|surface)|"
+    r"(?:was\s+|were\s+)?held\s+(?:yesterday|last\s+night|on)|took\s+place|concluded|winners?\s+announced|gala\s+held|awards?\s+held|festival\s+concluded|audio\s+launch\s+held|press\s+meet\s+held|wrapped\s+up\s+promotions?|"
+    r"(?:event|key|show|launch|gala|awards?|festival|celebration|success\s+meet|pre[-\s]?release|press\s+meet)\s+highlights?|highlights?\s+out(?:\s+now)?|best\s+moments?|(?:event\s+)?(?:photos?|pics?|pictures?|clips?)\s+(?:out|released|viral|surface)|"
     r"celebrated\s+(?:yesterday|last\s+night|in)|already\s+released|already\s+held|already\s+completed|already\s+out|"
     r"graced\s+the|attended\s+the"
     r")\b",
@@ -649,45 +771,216 @@ def _parse_release_date_obj(raw_date: str) -> tuple[datetime.date | None, bool]:
     return None, False
 
 
-def _is_already_released(headline: str, release_date_str: str = "") -> bool:
-    """STRICT GLOBAL RULE: Skip anything ALREADY released, completed, held, or dated before today.
-    Allow ONLY strictly UPCOMING (future), PENDING (2026 still-pending/unreleased or TBA), and POSTPONED items (including 2027–2029)."""
+_RELIABLE_SOURCE_RE = re.compile(
+    r"\b("
+    r"variety|deadline|hollywood\s+reporter|indiewire|screen\s+daily|collider|ign|empire|bbc|reuters|associated\s+press|"
+    r"the\s+guardian|new\s+york\s+times|the\s+hindu|indian\s+express|times\s+of\s+india|hindustan\s+times|ndtv|"
+    r"film\s+companion|pinkvilla|bollywood\s+hungama|cinema\s+express|ottplay|mathrubhumi|manorama|onmanorama|"
+    r"news18|mint|india\s+today|koimoi|sacnilk|galatta|123telugu|gulte|greatandhra|tmdb|official|"
+    r"netflix|prime\s+video|amazon|jiohotstar|hotstar|disney|sonyliv|zee5|apple\s+tv|warner\s+bros|sony\s+pictures|"
+    r"universal|paramount|a24|hombale|lyca|mythri|sun\s+pictures|dharma|yash\s+raj"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FORBIDDEN_GENERIC_VALUES = (
+    "released / check source",
+    "date tba / check source",
+    "check source",
+    "released/check source",
+)
+
+_EVENT_CATEGORIES = ("events", "celebrations", "awards", "festivals", "promotions")
+_MUSIC_CATEGORIES = ("song", "teaser", "trailer")
+_PROJECT_CATEGORIES = ("director", "actors", "production")
+
+_EXPLICIT_DAY_MONTH_FORMATS = ("%B %d", "%b %d", "%d %B", "%d %b")
+
+
+def _extract_source_tier(source_name: str, url: str = "") -> str:
+    src = f"{source_name or ''} {url or ''}".strip()
+    if not src:
+        return "unverified"
+    if re.search(r"\b(official|tmdb|netflix|prime\s+video|jiohotstar|sonyliv|zee5|apple\s+tv|hombale|lyca|mythri|sun\s+pictures|dharma|yash\s+raj|warner\s+bros|disney|universal|paramount|sony\s+pictures|a24)\b", src, re.I):
+        return "official"
+    if _RELIABLE_SOURCE_RE.search(src):
+        return "reliable"
+    if url.lower().startswith("http://") or url.lower().startswith("https://"):
+        return "standard"
+    return "unverified"
+
+
+def _classify_domain(category: str = "", headline: str = "", is_ott: bool = False) -> str:
+    """Separate validation domain: 'ott', 'music', 'events', 'projects', or 'theatrical'."""
+    c = (category or "").strip().lower()
+    if c == "ott" or is_ott:
+        return "ott"
+    if c in _MUSIC_CATEGORIES:
+        return "music"
+    if c in _EVENT_CATEGORIES:
+        return "events"
+    if c in _PROJECT_CATEGORIES:
+        return "projects"
+    h = headline or ""
+    if bool(_OTT_CONFIRMED_RE.search(h)) and not re.search(r"\b(in\s+theatr(?:e|es)\s+(?:now|today|on)|theatrical\s+release\s+date)\b", h, re.I):
+        return "ott"
+    return "theatrical"
+
+
+def _infer_date_with_year(raw_date: str, headline: str = "") -> tuple[datetime.date | None, bool]:
+    """Parse date using dynamic Asia/Kolkata year.
+    When only day+month are given (no year), infer current IST year if >= today;
+    infer next year ONLY if headline shows explicit future intent and no past release verb."""
+    parsed, has_year = _parse_release_date_obj(raw_date)
+    if parsed and has_year:
+        return parsed, True
+    s = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", (raw_date or "").strip(), flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s)
+    if not s:
+        return None, False
+    today = _ist_today()
+    for fmt_str in _EXPLICIT_DAY_MONTH_FORMATS:
+        try:
+            dt_no_yr = datetime.datetime.strptime(s, fmt_str).date()
+            cand = datetime.date(today.year, dt_no_yr.month, dt_no_yr.day)
+            if cand < today:
+                has_future_intent = bool(re.search(
+                    r"\b(upcoming|will\s+release|to\s+release|to\s+stream|will\s+stream|premieres?\s+on|scheduled\s+(?:for|on)|releasing\s+on|coming\s+on|hits?\s+(?:theatr(?:e|es)|netflix|prime|hotstar|jiohotstar|sonyliv|zee5)|postponed\s+to|delayed\s+to|moved\s+to|shifted\s+to|next\s+year)\b",
+                    headline or "",
+                    re.I,
+                ))
+                has_past_verb = bool(re.search(
+                    r"\b(released\s+on|held\s+on|concluded\s+on|premiered\s+on|dropped\s+on|out\s+on|streaming\s+since)\b",
+                    headline or "",
+                    re.I,
+                ))
+                if has_future_intent and not has_past_verb:
+                    return datetime.date(today.year + 1, dt_no_yr.month, dt_no_yr.day), True
+            return cand, False
+        except ValueError:
+            continue
+    return None, False
+
+
+def _extract_ott_future_date(headline: str) -> str:
+    """Extract the OTT-specific streaming date clause from a headline, ignoring past theatrical dates."""
+    date_tok = r"(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+20\d{2})?)"
+    m = re.search(
+        rf"\b(?:will\s+stream|to\s+stream|streaming\s+(?:from|starts?|begins?|on)|ott\s+(?:release|premiere|debut)(?:\s+date)?(?:\s+is|\s+on|\s+from)?|premieres?\s+on|hits?\s+(?:netflix|prime(?:\s+video)?|jiohotstar|hotstar|sonyliv|zee5|aha|apple\s*tv\+?|max|hulu|disney\+?))[^.;|]{{0,35}}?({date_tok})",
+        headline or "",
+        re.IGNORECASE,
+    )
+    return m.group(1).strip().title() if m else ""
+
+
+def _verify_ott_independent(headline: str, rel_date_str: str = "") -> tuple[bool, str]:
+    """Verify OTT status INDEPENDENTLY from theatrical release!
+    A movie already released in theatres CAN still be accepted if its OTT release is genuinely future or TBA.
+    Returns (is_already_released_on_ott, reason)."""
+    text = (headline or "").strip()
+    if _OTT_RELEASED_RE.search(text):
+        return True, "already_streaming_on_ott"
+    today = _ist_today()
+    ott_cand = _extract_ott_future_date(text)
+    if ott_cand:
+        ott_dt, _ = _infer_date_with_year(ott_cand, text)
+        if ott_dt and ott_dt < today:
+            return True, f"ott_date_past:{ott_dt.isoformat()}"
+        if ott_dt and ott_dt >= today:
+            return False, "ott_date_future"
+    # Check OTT rights acquired / date pending / OTT postponed (still future/pending!)
+    if _OTT_RIGHTS_RE.search(text) or _OTT_DATE_PENDING_RE.search(text):
+        return False, "ott_pending_or_rights"
+    ev_ok, _, new_dt = _extract_postponement_evidence(text)
+    if ev_ok:
+        if new_dt:
+            p_new, _ = _infer_date_with_year(new_dt, text)
+            if p_new and p_new < today:
+                return True, f"ott_postponed_new_date_past:{p_new.isoformat()}"
+        return False, "ott_postponed_verified"
+    # If rel_date_str was extracted from the headline, check if it was attached to a past theatrical mention
+    if rel_date_str and _has_confirmed_date(rel_date_str):
+        theat_past = re.search(
+            rf"\b(?:released|hit|came\s+out)\s+in\s+theatr(?:e|es)\s+(?:on\s+)?{re.escape(rel_date_str)}\b",
+            text,
+            re.IGNORECASE,
+        )
+        if theat_past:
+            # The date refers to theatrical release, NOT OTT — allow if headline has OTT intent!
+            return False, "theatrical_date_separate_from_ott"
+        parsed_rel, has_yr = _infer_date_with_year(rel_date_str, text)
+        if parsed_rel and has_yr and parsed_rel < today:
+            return True, f"ott_release_date_past:{parsed_rel.isoformat()}"
+    return False, "ott_valid"
+
+
+def _is_already_released(
+    headline: str,
+    release_date_str: str = "",
+    category: str = "",
+    is_ott: bool = False,
+) -> bool:
+    """STRICT GLOBAL RULE: Skip anything ALREADY released, completed, held, cancelled, or dated before IST today.
+    Theatrical and OTT are checked INDEPENDENTLY so future OTT releases of theatrical films are ALLOWED."""
     text = (headline or "").strip()
     if not text:
         return True
     if _JUNK_CONTENT_RE.search(text):
         return True
+    if _is_cancelled_text(text):
+        return True
 
-    has_future_or_pending = bool(_FUTURE_OVERRIDE_RE.search(text)) or bool(_POSTPONED_RE.search(text)) or bool(_PENDING_RE.search(text))
+    domain = _classify_domain(category, text, is_ott=is_ott)
+    if domain == "ott":
+        ott_blocked, _ = _verify_ott_independent(text, release_date_str)
+        return ott_blocked
 
-    # Block already-released / already-held / already-completed across ALL categories
-    # (Allow only if explicitly postponed/rescheduled/pending for a future run, e.g., "after delay, yet to release")
+    today = _ist_today()
+    has_future_or_pending = (
+        bool(_FUTURE_OVERRIDE_RE.search(text))
+        or bool(_VERIFIED_POSTPONED_RE.search(text))
+        or bool(_PENDING_RE.search(text))
+    )
+
+    # Check postponement new date: if explicitly postponed to a date already in the past, block it
+    ev_ok, _, new_dt = _extract_postponement_evidence(text)
+    if ev_ok and new_dt:
+        p_new, _ = _infer_date_with_year(new_dt, text)
+        if p_new and p_new < today:
+            return True
+    elif not ev_ok and _VERIFIED_POSTPONED_RE.search(text) and new_dt:
+        p_new, _ = _infer_date_with_year(new_dt, text)
+        if p_new and p_new < today:
+            return True
+
+    # Block already-released / already-held / already-completed across theatrical, music, events, projects
     if _ALREADY_DONE_OR_RELEASED_RE.search(text):
-        if not (bool(_POSTPONED_RE.search(text)) or bool(_PENDING_RE.search(text)) or bool(re.search(r"\b(yet\s+to|still\s+pending|postponed|rescheduled|2027|2028|2029)\b", text, re.I))):
+        if not (
+            ev_ok
+            or bool(_PENDING_RE.search(text))
+            or bool(re.search(r"\b(yet\s+to|still\s+pending|2027|2028|2029)\b", text, re.I))
+        ):
             return True
 
     if _SOFT_PAST_RE.search(text) and not has_future_or_pending:
         return True
 
-    today = datetime.date.today()
-    parsed, has_year = _parse_release_date_obj(release_date_str)
-    if parsed and has_year and parsed < today and not has_future_or_pending:
+    parsed, has_year = _infer_date_with_year(release_date_str, text)
+    if parsed and has_year and parsed < today and not (ev_ok or bool(_PENDING_RE.search(text))):
+        return True
+    if parsed and not has_year and parsed < today and not has_future_or_pending:
         return True
 
     rel_on = re.search(
-        r"\b(?:released|held|concluded)\s+on\s+((?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+20\d{2})?)",
+        r"\b(?:released|held|concluded|premiered)\s+on\s+((?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+20\d{2})?)",
         text,
         re.IGNORECASE,
     )
-    if rel_on and not has_future_or_pending:
+    if rel_on and not (ev_ok or bool(_PENDING_RE.search(text))):
         cand = rel_on.group(1)
-        p_dt, p_has_year = _parse_release_date_obj(cand)
-        if p_dt and p_has_year and p_dt < today:
+        p_dt, _ = _infer_date_with_year(cand, text)
+        if p_dt and p_dt < today:
             return True
-        if not p_has_year:
-            p_dt_yr, _ = _parse_release_date_obj(f"{cand} {today.year}")
-            if p_dt_yr and p_dt_yr < today:
-                return True
     return False
 
 _OTT_PLATFORMS = [
@@ -1013,7 +1306,7 @@ def _is_verified_movie_match(query: str, headline: str, movie: dict | None) -> b
     my_match = re.search(r"(\d{4})", raw_my)
     if my_match:
         movie_year = int(my_match.group(1))
-        cur_year = datetime.date.today().year
+        cur_year = _ist_today().year
         if hint_year is not None:
             if abs(movie_year - hint_year) > 1:
                 return False
@@ -1062,6 +1355,223 @@ def _extract_movie_query(headline: str) -> str:
 def _make_update_key(category: str, unique_str: str) -> str:
     norm = re.sub(r"\s+", " ", unique_str.lower()).strip()
     return hashlib.sha1(f"{category}:{norm}".encode("utf-8")).hexdigest()[:24]
+
+
+_DEDUP_NOISE_RE = re.compile(
+    r"\b(official|confirmed|breaking|exclusive|update|news|report|reports|announces?|announced|announcement|movie|film|upcoming|next|release|date|releases|postponed|delayed|pending|tba|official\s+ott|streaming|netflix|prime\s+video|jiohotstar|hotstar|sonyliv|zee5|theatr(?:e|es))\b",
+    re.IGNORECASE,
+)
+
+
+def _canonical_entity_key(title: str, item: dict | None = None) -> str:
+    """Normalize headline/title into a stable entity key for cross-outlet deduplication."""
+    if item:
+        mq = str(item.get("movie_query") or "").strip()
+        if mq and len(_norm_cmp(mq)) >= 3:
+            return _norm_cmp(mq)
+        dn = str(item.get("director_name") or "").strip()
+        ans = [str(a).strip() for a in (item.get("actor_names") or []) if str(a).strip()]
+        if dn and ans:
+            return _norm_cmp(f"{dn} {' '.join(sorted(a.lower() for a in ans[:2]))}")
+    s = _strip_source_suffix(unescape(title or ""))
+    s = re.sub(r"\b20\d{2}\b", " ", s)
+    s = _DEDUP_NOISE_RE.sub(" ", s)
+    s = _norm_cmp(s)
+    tokens = [t for t in s.split() if len(t) >= 2]
+    return " ".join(tokens[:5])
+
+
+def _dedup_bucket(category: str = "", global_state: str = "", domain: str = "") -> str:
+    """Bucket updates so duplicate announcements collide, while genuinely new developments
+    (e.g. OTT update after theatrical post, or verified postponement after upcoming) remain ALLOWED."""
+    c = (category or "").strip().lower()
+    st = (global_state or "").strip().lower()
+    if st == "postponed":
+        return "postponed"
+    if c == "ott" or domain == "ott":
+        return "ott"
+    if c == "teaser":
+        return "teaser"
+    if c == "trailer":
+        return "trailer"
+    if c == "song":
+        return "music"
+    if c in _EVENT_CATEGORIES:
+        return "events"
+    if c == "production":
+        return "shooting"
+    if c in ("director", "actors"):
+        return "projects"
+    return "theatrical"
+
+
+def _canonical_dedup_sig(item: dict) -> str:
+    cat = str(item.get("category") or "upcoming")
+    headline = str(item.get("headline") or item.get("title") or "")
+    is_ott_item = (cat == "ott") or bool(item.get("ott_status")) or bool(_detect_platforms(str(item.get("platform") or "")))
+    domain = _classify_domain(cat, headline, is_ott=is_ott_item)
+    g_state = str(item.get("global_state") or "")
+    if not g_state:
+        ev_ok, _, _ = _extract_postponement_evidence(headline)
+        g_state = "postponed" if ev_ok else ("pending" if not _has_confirmed_date(str(item.get("release_date") or "")) else "upcoming")
+    entity = _canonical_entity_key(str(item.get("title") or headline), item=item)
+    if not entity:
+        entity = _norm_cmp(headline)[:32]
+    return f"{entity}::{_dedup_bucket(cat, g_state, domain)}"
+
+
+def _corroborate_sources(items: list[dict]) -> None:
+    """Count distinct independent outlets covering the same (entity, bucket) across fetched batch."""
+    sig_sources: dict[str, set[str]] = {}
+    for it in items:
+        sig = _canonical_dedup_sig(it)
+        src = str(it.get("source_name") or "").strip().lower() or "unknown"
+        sig_sources.setdefault(sig, set()).add(src)
+    for it in items:
+        sig = _canonical_dedup_sig(it)
+        srcs = sig_sources.get(sig) or set()
+        it["corroborated_sources"] = max(1, len(srcs))
+
+
+def verify_update_before_publish(
+    item: dict,
+    recent_posted: list[dict] | None = None,
+    batch_sigs: set[str] | None = None,
+) -> tuple[bool, str, dict]:
+    """Final 10-Point Publishing Validation Gate executed BEFORE Telegram publishing.
+    Returns (allowed, reason, verified_item_copy)."""
+    v = dict(item or {})
+    headline = str(v.get("headline") or v.get("title") or "").strip()
+    title = str(v.get("title") or "").strip()
+    url = str(v.get("url") or "").strip()
+    raw_cat = str(v.get("category") or "upcoming").strip().lower()
+    platform = str(v.get("platform") or "").strip()
+    rel_date = str(v.get("release_date") or "").strip()
+    src_name = str(v.get("source_name") or "").strip()
+
+    # 1. Source-supported non-empty title & headline
+    if not title or len(title) < 2 or not headline:
+        return False, "empty_title_or_headline", v
+    if _JUNK_CONTENT_RE.search(headline):
+        return False, "junk_non_update_content", v
+
+    # 2. Valid source URL (must be http/https) and reliable source tier
+    parsed_url = urlparse(url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        return False, "invalid_source_url", v
+    src_tier = _extract_source_tier(src_name, url)
+    v["source_tier"] = src_tier
+
+    # 3. Block cancelled / shelved / scrapped items globally
+    if _is_cancelled_text(f"{headline} {v.get('overview') or ''}"):
+        return False, "cancelled_or_shelved", v
+
+    # 4. Reject forbidden generic unverifiable placeholder strings
+    if rel_date.lower() in _FORBIDDEN_GENERIC_VALUES or platform.lower() in _FORBIDDEN_GENERIC_VALUES:
+        return False, "forbidden_generic_value", v
+
+    # 5. Category & domain mapping (all 12 global categories supported)
+    is_ott_item = (raw_cat == "ott") or bool(_detect_platforms(platform)) or bool(_OTT_CONFIRMED_RE.search(headline)) or bool(v.get("ott_status"))
+    domain = _classify_domain(raw_cat, headline, is_ott=is_ott_item)
+    v["validation_domain"] = domain
+
+    # 6. Independent per-domain release/completion verification (theatrical vs OTT vs music vs events vs projects)
+    if domain == "ott":
+        ott_blocked, ott_reason = _verify_ott_independent(headline, rel_date)
+        if ott_blocked:
+            return False, ott_reason, v
+        ott_cand = _extract_ott_future_date(headline)
+        if ott_cand:
+            rel_date = ott_cand
+            v["release_date"] = ott_cand
+        elif ott_reason in ("theatrical_date_separate_from_ott", "ott_pending_or_rights"):
+            rel_date = "Date Pending / TBA"
+            v["release_date"] = rel_date
+    else:
+        if _is_already_released(headline, rel_date, category=raw_cat, is_ott=False):
+            return False, f"already_released_or_completed_{domain}", v
+
+    # 7. Strict postponement verification (never publish postponement rumours or past new dates as POSTPONED)
+    conf_tier, _ = _detect_confirmation_tier(headline, raw_cat)
+    v["conf_tier"] = conf_tier
+    v["is_rumour"] = conf_tier in ("rumour", "discussion", "plan", "report")
+    ev_ok, orig_dt, new_dt = _extract_postponement_evidence(headline)
+    claimed_postponed = (raw_cat == "postponed") or (str(v.get("global_state") or "") == "postponed") or bool(v.get("is_postponed"))
+    if claimed_postponed and not ev_ok:
+        # Downgrade unverified / rumoured postponement (NEVER publish as POSTPONED!)
+        v["is_postponed"] = False
+        if _has_confirmed_date(rel_date) and not _POSTPONEMENT_RUMOUR_RE.search(headline):
+            v["is_pending"] = False
+            v["global_state"] = "upcoming"
+            if raw_cat == "postponed":
+                v["category"] = "upcoming"
+        else:
+            v["is_pending"] = True
+            v["global_state"] = "pending"
+            if raw_cat == "postponed":
+                v["category"] = "pending"
+            if not _has_confirmed_date(rel_date):
+                v["release_date"] = "Date Pending / TBA"
+    elif ev_ok:
+        if new_dt:
+            p_new, _ = _infer_date_with_year(new_dt, headline)
+            if p_new and p_new < _ist_today():
+                return False, "postponed_new_date_past", v
+            v["release_date"] = new_dt
+        v["is_postponed"] = True
+        v["is_pending"] = False
+        v["global_state"] = "postponed"
+        v["original_date"] = orig_dt
+        v["new_date"] = new_dt
+    else:
+        v["is_postponed"] = False
+        v["global_state"] = _classify_global_state(False, rel_date, conf_tier, headline)
+        v["is_pending"] = (v["global_state"] == "pending")
+
+    # 8. Dynamic Asia/Kolkata date sanity for dated UPCOMING items
+    if v["global_state"] == "upcoming" and _has_confirmed_date(str(v.get("release_date") or "")):
+        d_obj, d_has_yr = _infer_date_with_year(str(v.get("release_date") or ""), headline)
+        if d_obj and d_obj < _ist_today():
+            if domain == "ott":
+                _, ott_why = _verify_ott_independent(headline, str(v.get("release_date") or ""))
+                if ott_why not in ("theatrical_date_separate_from_ott", "ott_date_future", "ott_pending_or_rights", "ott_postponed_verified"):
+                    return False, f"upcoming_date_past:{d_obj.isoformat()}", v
+            elif d_has_yr or not bool(_PENDING_RE.search(headline)):
+                return False, f"upcoming_date_past:{d_obj.isoformat()}", v
+
+    # 9. Valid final status strictly in ('upcoming', 'pending', 'postponed')
+    if v.get("global_state") not in ("upcoming", "pending", "postponed"):
+        return False, "invalid_global_state", v
+
+    # 10. Cross-outlet & cross-category duplicate check (allows distinct new developments!)
+    dedup_sig = _canonical_dedup_sig(v)
+    v["dedup_sig"] = dedup_sig
+    if batch_sigs is not None and dedup_sig in batch_sigs:
+        return False, "duplicate_in_batch", v
+    if recent_posted:
+        for rec in recent_posted:
+            rec_cat = str(rec.get("category") or "upcoming")
+            rec_title = str(rec.get("title") or "")
+            rec_overview = str(rec.get("overview") or "")
+            rec_date = str(rec.get("release_date") or "")
+            rec_plat = str(rec.get("platform") or "")
+            rec_is_ott = (rec_cat == "ott") or bool(_detect_platforms(rec_plat))
+            rec_state = "postponed" if rec_cat == "postponed" else ("pending" if not _has_confirmed_date(rec_date) else "upcoming")
+            if rec_overview:
+                ev_r, _, _ = _extract_postponement_evidence(rec_overview)
+                if ev_r:
+                    rec_state = "postponed"
+            rec_dom = _classify_domain(rec_cat, rec_title, is_ott=rec_is_ott)
+            rec_entity = _canonical_entity_key(rec_title)
+            rec_sig = f"{rec_entity}::{_dedup_bucket(rec_cat, rec_state, rec_dom)}" if rec_entity else ""
+            if rec_sig and rec_sig == dedup_sig:
+                return False, "duplicate_recent_posted", v
+
+    # Attach verification audit metadata
+    v["verified_at"] = _ist_today().isoformat()
+    v["verification_result"] = f"PASSED ({domain})"
+    v.setdefault("corroborated_sources", 1)
+    return True, "ok", v
 
 
 _DIRECTOR_SIGNAL_RE = re.compile(
@@ -1563,7 +2073,8 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 continue
             platform = _detect_platforms(headline)
             release_date = _extract_release_date(headline)
-            if _is_already_released(headline, release_date):
+            is_ott_hint = (category == "ott") or bool(platform) or bool(_OTT_CONFIRMED_RE.search(headline))
+            if _is_already_released(headline, release_date, category=category, is_ott=is_ott_hint):
                 continue
             dir_name, act_names = _extract_director_actor_from_headline(headline)
             is_dir_update = category == "director" or (bool(dir_name) and bool(_DIRECTOR_SIGNAL_RE.search(headline)))
@@ -1578,11 +2089,11 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 continue
             seen_local.add(key)
 
-            rel_state = _detect_release_state(headline)
             conf_tier, _ = _detect_confirmation_tier(headline, category)
-            is_ott_item = (category == "ott") or bool(platform) or bool(_OTT_CONFIRMED_RE.search(headline)) or (rel_state == "ott_released")
-            is_rumour = conf_tier in ("rumour", "discussion", "report")
-            is_postponed = category == "postponed" or bool(_POSTPONED_RE.search(headline))
+            is_ott_item = is_ott_hint
+            is_rumour = conf_tier in ("rumour", "discussion", "plan", "report")
+            ev_ok, orig_dt, new_dt = _extract_postponement_evidence(headline)
+            is_postponed = ev_ok
             prod_house = _extract_production_house(headline)
             prod_stage = _detect_production_stage(headline)
             shoot_plan = _extract_shoot_plan(headline)
@@ -1598,12 +2109,10 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
             is_breaking = category == "breaking" or bool(_BREAKING_RE.search(headline))
             is_actor_next = category == "actors" or (bool(act_names) and bool(_ACTOR_NEXT_SIGNAL_RE.search(headline)) and not is_dir_update)
             expected_shoot = _extract_expected_shoot_date(headline)
-            is_ott_item = (category == "ott") or bool(platform) or bool(_OTT_CONFIRMED_RE.search(headline))
-            is_rumour = conf_tier in ("rumour", "discussion", "plan", "report")
-            global_state = _classify_global_state(is_postponed, release_date, conf_tier, headline)
+            global_state = _classify_global_state(is_postponed, new_dt or release_date, conf_tier, headline)
             is_pending = (global_state == "pending")
             is_postponed = (global_state == "postponed")
-            ott_key, _ = _detect_ott_status(headline, platform, is_postponed, conf_tier, release_date) if is_ott_item else ("", "")
+            ott_key, _ = _detect_ott_status(headline, platform, is_postponed, conf_tier, new_dt or release_date) if is_ott_item else ("", "")
 
             resolved_cat = (
                 "awards"
@@ -1709,7 +2218,10 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 "title": display_title,
                 "movie_query": movie_query,
                 "platform": platform or default_plat,
-                "release_date": release_date or event_info.get("event_date") or fallback_date,
+                "release_date": (new_dt if is_postponed and new_dt else release_date) or event_info.get("event_date") or fallback_date,
+                "original_date": orig_dt if is_postponed else "",
+                "new_date": new_dt if is_postponed else "",
+                "source_pub_date": pub_date,
                 "url": link,
                 "poster": "",
                 "overview": "",
@@ -1760,7 +2272,7 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
     ZERO already-released movies allowed!"""
     if not TMDB_API_KEY:
         return []
-    today = datetime.date.today()
+    today = _ist_today()
     tomorrow_iso = (today + datetime.timedelta(days=1)).isoformat()
     end_2029_iso = "2029-12-31"
     near_window = (today + datetime.timedelta(days=180)).isoformat()
@@ -2173,15 +2685,13 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
         if event_status:
             lines.append(f"<b>◈</b>  {fmt('Event Update')}: <b>{escape(event_status)}</b>")
     else:
-        # Separate Theatre Release vs Expected Release vs OTT cleanly (never blend them!)
+        # Separate Theatre Release vs Expected Release vs OTT cleanly (never blend or emit generic unverifiable labels!)
         rel_lbl = fmt("Expected Release") if is_unconfirmed_project else fmt("Theatre Release")
-        theatre_val = rel_date_raw if (not is_ott) else "Released / Check Source"
-        if not is_ott:
-            if rel_state == "released_today":
-                theatre_val = "Released Today"
-            elif rel_state == "released_week":
-                theatre_val = f"Released This Week ({rel_date_raw})" if _has_confirmed_date(rel_date_raw) else "Released This Week"
-            elif is_postponed and not _has_confirmed_date(rel_date_raw):
+        if is_ott:
+            theatre_val = "Separate from OTT Update"
+        else:
+            theatre_val = rel_date_raw
+            if is_postponed and not _has_confirmed_date(rel_date_raw):
                 theatre_val = "Postponed (New Date TBA)"
             elif is_pending:
                 theatre_val = "Pending / Unconfirmed"
@@ -2221,7 +2731,7 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
 
     # Clean summary note (strip internal meta prefix lines if coming from stored overview)
     clean_note = re.sub(
-        r"^(?:(?:Director|Actor\(s\)|Production House|Stage|Shooting Plan|Expected Shoot|Music|Event|Event Status|Venue|Chief Guest|Source):[^\n]+\n?)+",
+        r"^(?:(?:Director|Actor\(s\)|Production House|Stage|Shooting Plan|Expected Shoot|Music|Event|Event Status|Venue|Chief Guest|Source|Source Tier|Verified|Original Date|Published|Sources):[^\n]+\n?)+",
         "",
         overview_raw or headline_raw,
     ).strip()
@@ -2405,7 +2915,7 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
 
 
 def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
-    month_lbl = datetime.date.today().strftime("%B %Y")
+    month_lbl = _ist_today().strftime("%B %Y")
     if not items:
         text = (
             f"<b>🍿 {fmt('MOVIE & OTT UPDATES')} · {fmt(month_lbl.upper())}</b>\n"
@@ -2599,15 +3109,30 @@ async def post_new_updates_to_channel(
     if not items:
         return 0, "No live release items fetched"
 
+    # Cross-outlet corroboration count before final validation gate
+    _corroborate_sources(items)
+    recent_posted = await get_recent_posted_updates(limit=120)
+    batch_sigs: set[str] = set()
+
     fresh: list[dict] = []
     for it in items:
-        if _is_already_released(str(it.get("headline") or it.get("title") or ""), str(it.get("release_date") or "")):
+        if await is_update_posted(it["update_key"]):
             continue
-        if not await is_update_posted(it["update_key"]):
-            fresh.append(it)
+        ok, skip_reason, verified_it = verify_update_before_publish(
+            it,
+            recent_posted=recent_posted,
+            batch_sigs=batch_sigs,
+        )
+        if not ok:
+            logger.debug("Skipped update (%s): %s", skip_reason, str(it.get("title") or "")[:60])
+            continue
+        sig = str(verified_it.get("dedup_sig") or "")
+        if sig:
+            batch_sigs.add(sig)
+        fresh.append(verified_it)
 
     if not fresh:
-        return 0, "All caught up — no new releases"
+        return 0, "All caught up — no new verified releases"
 
     posted = 0
     to_post = fresh[:max_posts]
@@ -2641,6 +3166,16 @@ async def post_new_updates_to_channel(
             meta_lines.append(f"Chief Guest: {enriched['chief_guest']}")
         if enriched.get("source_name") and "Source:" not in store_overview:
             meta_lines.append(f"Source: {enriched['source_name']}")
+        if enriched.get("source_tier") and "Source Tier:" not in store_overview:
+            meta_lines.append(f"Source Tier: {enriched['source_tier']}")
+        if enriched.get("original_date") and "Original Date:" not in store_overview:
+            meta_lines.append(f"Original Date: {enriched['original_date']}")
+        if enriched.get("source_pub_date") and "Published:" not in store_overview:
+            meta_lines.append(f"Published: {enriched['source_pub_date']}")
+        if enriched.get("corroborated_sources") and "Sources:" not in store_overview:
+            meta_lines.append(f"Sources: {enriched['corroborated_sources']}")
+        if enriched.get("verification_result") and "Verified:" not in store_overview:
+            meta_lines.append(f"Verified: {enriched['verification_result']} ({enriched.get('verified_at') or _ist_today().isoformat()})")
         if meta_lines:
             store_overview = "\n".join(meta_lines) + "\n" + store_overview.strip()
         try:
@@ -2692,7 +3227,7 @@ async def post_monthly_roundup_to_channel(bot: Bot, force: bool = False) -> tupl
     if not channel:
         return False, "No channel set. Use /setchannel @yourchannel"
 
-    today = datetime.date.today()
+    today = _ist_today()
     ym = today.strftime("%Y-%m")
     if not force:
         if not await is_autopost_enabled():
@@ -2773,7 +3308,7 @@ async def post_weekly_ott_digest_to_channel(bot: Bot, force: bool = False) -> tu
     channel = await get_active_updates_channel()
     if not channel:
         return False, "No channel set"
-    today = datetime.date.today()
+    today = _ist_today()
     iso_year, iso_week, _ = today.isocalendar()
     week_key = f"{iso_year}-W{iso_week:02d}"
     if not force:
@@ -2785,7 +3320,7 @@ async def post_weekly_ott_digest_to_channel(bot: Bot, force: bool = False) -> tu
         if (await get_bot_setting("last_weekly_digest", "")).strip() == week_key:
             return False, "Already posted this week"
 
-    since_ts = int((datetime.datetime.now() - datetime.timedelta(days=7)).timestamp())
+    since_ts = int((_ist_now() - datetime.timedelta(days=7)).timestamp())
     recent = await get_recent_posted_updates(limit=25, since_ts=since_ts)
     ott_items = [r for r in recent if r.get("category") == "ott"]
     if not ott_items:
