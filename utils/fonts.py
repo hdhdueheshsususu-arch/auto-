@@ -1,7 +1,7 @@
 from html import escape
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from config import BRAND_NAME, BRAND_SUBTITLE, FONT_STYLE
+from config import BOT_USERNAME, BRAND_NAME, BRAND_SUBTITLE, FONT_STYLE
 
 SMALL_CAPS_MAP = {
     "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ꜰ", "g": "ɢ",
