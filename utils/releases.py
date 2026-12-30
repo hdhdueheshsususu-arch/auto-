@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from html import escape, unescape
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
@@ -48,6 +49,21 @@ from database.db import (
     mark_update_posted,
     set_bot_setting,
 )
+try:
+    from database.db import (
+        is_entity_released,
+        mark_entity_released,
+        record_verification_event,
+    )
+except ImportError:
+    async def is_entity_released(entity_key: str, domain: str) -> str:  # type: ignore[misc]
+        return ""
+
+    async def mark_entity_released(entity_key: str, domain: str, title: str = "", status: str = "RELEASED", evidence_url: str = "") -> None:  # type: ignore[misc]
+        return None
+
+    async def record_verification_event(update_key: str, title: str, category: str, decision: str, reason: str, source_name: str = "", url: str = "", release_date: str = "", lifecycle_status: str = "") -> None:  # type: ignore[misc]
+        return None
 from utils.fonts import DIVIDER, fmt
 from utils.imdb import lookup_movie
 
@@ -64,96 +80,109 @@ _HEADERS = {
 RSS_FEEDS: list[tuple[str, str]] = [
     (
         "ott",
-        "https://news.google.com/rss/search?q=upcoming+OTT+release+date+OR+official+OTT+release+coming+soon+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+Sun+NXT+OR+ManoramaMAX&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+OTT+release+date+OR+official+OTT+release+coming+soon+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+Sun+NXT+OR+ManoramaMAX+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo+-PlayStation+-Steam&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "ott",
-        "https://news.google.com/rss/search?q=OTT+rights+acquired+OR+OTT+release+date+pending+OR+OTT+release+postponed+Netflix+OR+Prime+Video+OR+JioHotstar+OR+SonyLIV+OR+ZEE5&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=OTT+rights+acquired+OR+OTT+release+date+pending+OR+OTT+release+postponed+Netflix+OR+Prime+Video+OR+JioHotstar+OR+SonyLIV+OR+ZEE5+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "ott",
-        "https://news.google.com/rss/search?q=upcoming+streaming+release+date+movie+Netflix+OR+Max+OR+Apple+TV+OR+Hulu+OR+Prime+Video+OR+Disney&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=upcoming+streaming+release+date+movie+Netflix+OR+Max+OR+Apple+TV+OR+Hulu+OR+Prime+Video+OR+Disney+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo+-Steam&hl=en-US&gl=US&ceid=US:en",
+    ),
+    (
+        "series",
+        "https://news.google.com/rss/search?q=upcoming+web+series+OR+TV+series+OR+new+season+OR+season+announced+2027+OR+2028+OR+2029+Netflix+OR+Prime+Video+OR+Apple+TV+OR+HBO+OR+Max+OR+Disney+OR+JioHotstar+OR+K-drama+OR+anime+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "upcoming",
-        "https://news.google.com/rss/search?q=upcoming+movie+release+date+announced+OR+newly+announced+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+OR+Korean+OR+Anime&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+release+date+announced+OR+newly+announced+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+OR+Korean+OR+Anime+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo+-PlayStation+-Steam&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "upcoming",
-        "https://news.google.com/rss/search?q=upcoming+movie+2027+OR+2028+OR+2029+OR+2030+announced+OR+release+date+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+2027+OR+2028+OR+2029+OR+2030+announced+OR+release+date+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo+-PlayStation+-Steam&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "upcoming",
+        "https://news.google.com/rss/search?q=upcoming+Korean+OR+Japanese+OR+Chinese+OR+French+OR+Spanish+OR+European+film+OR+movie+2027+OR+2028+OR+2029+release+date+OR+announced+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo+-Steam&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "postponed",
-        "https://news.google.com/rss/search?q=movie+release+postponed+OR+delayed+OR+rescheduled+OR+pushed+back+2027+OR+2028+OR+2029+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=movie+release+postponed+OR+delayed+OR+rescheduled+OR+pushed+back+2027+OR+2028+OR+2029+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "pending",
-        "https://news.google.com/rss/search?q=movie+release+pending+OR+yet+to+release+OR+unreleased+OR+no+release+date+OR+censor+pending+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=movie+release+pending+OR+yet+to+release+OR+unreleased+OR+no+release+date+OR+censor+pending+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+-game+-gaming+-GTA&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "production",
-        "https://news.google.com/rss/search?q=upcoming+movie+in+production+OR+filming+now+OR+shooting+to+start+OR+next+schedule+OR+pre-production+OR+goes+on+floors+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+in+production+OR+filming+now+OR+shooting+to+start+OR+next+schedule+OR+pre-production+OR+goes+on+floors+2027+OR+2028+-game+-gaming+-GTA&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "teaser",
-        "https://news.google.com/rss/search?q=upcoming+movie+teaser+date+OR+teaser+launch+OR+first+look+launch+OR+teaser+postponed+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+teaser+date+OR+teaser+launch+OR+first+look+launch+OR+teaser+postponed+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "trailer",
-        "https://news.google.com/rss/search?q=upcoming+movie+trailer+date+OR+trailer+launch+OR+trailer+postponed+2027+OR+2028+Hollywood+OR+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+trailer+date+OR+trailer+launch+OR+trailer+postponed+2027+OR+2028+Hollywood+OR+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "song",
-        "https://news.google.com/rss/search?q=upcoming+song+OR+first+single+release+date+OR+music+album+announced+OR+soundtrack+2027+OR+2028+movie&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+song+OR+first+single+release+date+OR+movie+music+album+announced+OR+film+soundtrack+2027+OR+2028+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "rumour",
-        "https://news.google.com/rss/search?q=upcoming+movie+rumour+OR+rumor+OR+in+talks+OR+reportedly+OR+planning+to+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+rumour+OR+rumor+OR+in+talks+OR+reportedly+OR+planning+to+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "director",
-        "https://news.google.com/rss/search?q=director+next+movie+OR+next+film+teams+up+with+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=director+next+movie+OR+next+film+teams+up+with+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+-game+-GTA&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "director",
-        "https://news.google.com/rss/search?q=director+next+movie+OR+next+film+starring+OR+teams+up+with+Hollywood+OR+Korean+OR+upcoming&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=director+next+movie+OR+next+film+starring+OR+teams+up+with+Hollywood+OR+Korean+OR+upcoming+-game+-GTA+-PS5&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "director",
-        "https://news.google.com/rss/search?q=to+direct+next+film+OR+to+helm+next+movie+starring+OR+in+talks+with&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=to+direct+next+film+OR+to+helm+next+movie+starring+OR+in+talks+with+-game+-GTA&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "events",
-        "https://news.google.com/rss/search?q=upcoming+audio+launch+OR+music+launch+date+OR+movie+launch+date+OR+pre-release+event+OR+special+screening+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+audio+launch+OR+music+launch+date+OR+movie+launch+date+OR+pre-release+event+OR+special+screening+2027+OR+2028+-game+-GTA&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "celebrations",
-        "https://news.google.com/rss/search?q=upcoming+50+days+celebration+OR+100+days+celebration+OR+silver+jubilee+OR+movie+anniversary+OR+success+celebration+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+50+days+celebration+OR+100+days+celebration+OR+silver+jubilee+OR+movie+anniversary+OR+success+celebration+2027+OR+2028+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "awards",
-        "https://news.google.com/rss/search?q=upcoming+National+Film+Awards+OR+Filmfare+OR+SIIMA+OR+IIFA+OR+Oscars+OR+Golden+Globes+OR+BAFTA+date+announced+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+National+Film+Awards+OR+Filmfare+OR+SIIMA+OR+IIFA+OR+Oscars+OR+Golden+Globes+OR+BAFTA+date+announced+2027+OR+2028+-game+-gaming+-GTA+-PS5&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "awards",
+        "https://news.google.com/rss/search?q=nominations+announced+Oscars+OR+Golden+Globes+OR+BAFTA+OR+Emmy+OR+Filmfare+OR+SIIMA+OR+National+Film+Awards+2027+OR+2028+-game+-gaming+-GTA+-PS5&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "festivals",
-        "https://news.google.com/rss/search?q=upcoming+Cannes+OR+IFFI+OR+IFFK+OR+Venice+Film+Festival+OR+TIFF+OR+Sundance+OR+Berlinale+dates+announced+2027+OR+2028+OR+2029&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=upcoming+Cannes+OR+IFFI+OR+IFFK+OR+Venice+Film+Festival+OR+TIFF+OR+Sundance+OR+Berlinale+OR+music+festival+dates+announced+2027+OR+2028+OR+2029+-game+-gaming+-GTA+-PS5&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "promotions",
-        "https://news.google.com/rss/search?q=upcoming+movie+promotions+OR+promotional+tour+date+OR+fan+meet+OR+cast+crew+meetup+OR+press+meet+scheduled+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+promotions+OR+promotional+tour+date+OR+fan+meet+OR+cast+crew+meetup+OR+press+meet+scheduled+2027+OR+2028+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "breaking",
-        "https://news.google.com/rss/search?q=breaking+news+upcoming+movie+OR+cinema+official+announcement+2027+OR+2028+OR+2029+OR+2030+worldwide+OR+Bollywood+OR+Mollywood+OR+Kollywood+OR+Tollywood+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=breaking+news+upcoming+movie+OR+cinema+official+announcement+2027+OR+2028+OR+2029+OR+2030+worldwide+OR+Bollywood+OR+Mollywood+OR+Kollywood+OR+Tollywood+OR+Hollywood+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "actors",
-        "https://news.google.com/rss/search?q=actor+next+movie+OR+next+film+OR+upcoming+movies+OR+signs+next+film+2027+OR+2028+Vijay+OR+Mohanlal+OR+Mammootty+OR+SRK+OR+Prabhas+OR+Ajith+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=actor+next+movie+OR+next+film+OR+upcoming+movies+OR+signs+next+film+2027+OR+2028+Vijay+OR+Mohanlal+OR+Mammootty+OR+SRK+OR+Prabhas+OR+Ajith+OR+Hollywood+-game+-GTA&hl=en-IN&gl=IN&ceid=IN:en",
     ),
 ]
 
 BOT_CATEGORIES: dict[str, tuple[str, str]] = {
     "upcoming": ("🎬", "Movies"),
+    "series": ("📺", "Series"),
     "ott": ("📺", "OTT"),
     "song": ("🎵", "Music"),
     "events": ("🎤", "Audio Launch & Events"),
@@ -322,7 +351,7 @@ _OTT_CONFIRMED_RE = re.compile(
 )
 
 _OTT_RELEASED_RE = re.compile(
-    r"\b(now\s+streaming|streaming\s+now|is\s+streaming|currently\s+streaming|available\s+to\s+stream|ott\s+released|out\s+now\s+on\s+(?:netflix|prime|hotstar|jiohotstar|sonyliv|zee5|aha|apple\s*tv|hulu|max|disney)|begins?\s+streaming\s+today|now\s+available\s+on)\b",
+    r"\b(now\s+streaming|streaming\s+now|is\s+streaming|currently\s+streaming|available\s+to\s+stream|ott\s+released|out\s+now\s+on\s+(?:netflix|prime|hotstar|jiohotstar|sonyliv|zee5|aha|apple\s*tv|hulu|max|disney)|begins?\s+streaming\s+today|now\s+available\s+on|all\s+episodes?\s+(?:now\s+)?streaming|season\s+\d+\s+(?:is\s+)?now\s+streaming|new\s+episodes?\s+streaming\s+now)\b",
     re.IGNORECASE,
 )
 
@@ -480,7 +509,7 @@ def _detect_music_subtype(text: str) -> str:
         return "Singer Update"
     if re.search(r"\bsong\s+release\s+date\b", t, re.I):
         return "Song Release Date"
-    if re.search(r"\b(song|single|track|promo\s+song|music)\b", t, re.I):
+    if re.search(r"\b(movie\s+song|film\s+song|promo\s+song|first\s+single|second\s+single|title\s+track|new\s+song|song\s+(?:announced|announcement|teaser|promo|update)|(?:soundtrack|ost)\s+(?:of|from|for)\s+the\s+(?:movie|film|series))\b", t, re.I):
         return "New Song Announcement"
     return ""
 
@@ -626,7 +655,87 @@ def _extract_event_details(text: str) -> dict[str, str]:
         if val.lower() not in ("announced", "revealed", "confirmed", "tba", "for", "at"):
             details["chief_guest"] = val
     details["event_date"] = _extract_release_date(t)
+    details["location"] = ""
+    loc_m = re.search(
+        r"\bin\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?(?:,\s*[A-Z][A-Za-z ]{2,22})?)(?=\s+(?:on|for|from|in\s+20\d{2}|this|next)\b|[.;,|]|$)",
+        t,
+    )
+    if loc_m:
+        loc_val = loc_m.group(1).strip(" ,.-")
+        if loc_val.lower() not in ("the", "this", "next", "india", "theatres", "theaters", "cinemas", "production", "talks", "development", "post", "pre"):
+            if re.search(r"\b(mumbai|chennai|kochi|hyderabad|bengaluru|bangalore|delhi|kolkata|thiruvananthapuram|trivandrum|los\s+angeles|hollywood|new\s+york|london|paris|cannes|venice|berlin|toronto|busan|tokyo|seoul|dubai|abu\s+dhabi|singapore|goa|usa|uk|france|italy|germany|canada|japan|south\s+korea|uae|india)\b", loc_val, re.I):
+                details["location"] = loc_val
     return details
+
+
+_SERIES_RE = re.compile(
+    r"\b(web\s+series|tv\s+series|television\s+series|miniseries|mini[-\s]series|k[-\s]?drama|j[-\s]?drama|c[-\s]?drama|anime\s+series|new\s+season|season\s+\d+|episode\s+\d+|series\s+finale|season\s+finale|renewed\s+for\s+season)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_award_classification(text: str) -> tuple[str, str, bool]:
+    """CRITICAL Awards Rule:
+    - Winners Announced / Award Won / Ceremony Completed => block as completed (blocked=True)
+    - Nominations Announced / Nominated => NOT generic 'Pending'; use 'Award Result Pending'
+    - Ceremony Upcoming => allowed
+    Returns (update_type, status_label, should_block)."""
+    t = text or ""
+    if re.search(r"\b(winners?\s+(?:announced|revealed|list|full\s+list)|wins?\s+(?:best|the|big|award|oscar|filmfare|national)|won\s+(?:best|the|award|oscar|filmfare|national)|award\s+won|ceremony\s+concluded|awards?\s+(?:held|concluded|wrapped))\b", t, re.I):
+        if not re.search(r"\b(nominations?|upcoming|scheduled\s+for|2027|2028|2029|2030)\b", t, re.I):
+            return "Winners Announced", "Award Ceremony Completed", True
+        if re.search(r"\b(winners?\s+(?:announced|revealed|list)|full\s+list\s+of\s+winners?|won\s+best)\b", t, re.I):
+            return "Winners Announced", "Award Ceremony Completed", True
+    if re.search(r"\b(nominations?\s+(?:announced|revealed|out|released)|nominated\s+for|earns?\s+nomination|bags?\s+nomination|shortlisted\s+for|nominees?\s+announced)\b", t, re.I):
+        return "Nominations Announced", "Award Result Pending", False
+    if re.search(r"\b(upcoming|scheduled|set\s+for|date\s+announced|ceremony\s+date|to\s+be\s+held)\b", t, re.I):
+        return "Award Ceremony Upcoming", "Confirmed Event", False
+    return "Award Ceremony Upcoming", "Pending / Date TBA", False
+
+
+def _detect_series_classification(text: str, rel_date: str, is_postponed: bool) -> str:
+    """Classify Web/TV Series into exact update types."""
+    t = text or ""
+    if is_postponed:
+        return "Postponed"
+    if re.search(r"\b(season\s+\d+\s+announced|renewed\s+for\s+season\s+\d+|new\s+season\s+announced)\b", t, re.I):
+        return "Season Announced"
+    if re.search(r"\b(new\s+season|season\s+\d+)\b", t, re.I) and _has_confirmed_date(rel_date):
+        return "New Season Upcoming"
+    if re.search(r"\b(episode\s+\d+|next\s+episode|upcoming\s+episode)\b", t, re.I):
+        return "Episode Upcoming"
+    if _has_confirmed_date(rel_date):
+        return "Release Date Confirmed"
+    return "Pending"
+
+
+def _classify_date_precision(rel_date: str, headline: str, conf_tier: str, is_postponed: bool) -> str:
+    """Strict release date precision labels — NEVER invent dates or label rumours as Confirmed."""
+    t = headline or ""
+    rd = (rel_date or "").strip()
+    if is_postponed:
+        return "Postponed" if _has_confirmed_date(rd) else "Postponed / New Date TBA"
+    if not _has_confirmed_date(rd):
+        return "Pending / Date TBA"
+    if conf_tier in ("rumour", "discussion", "plan", "report") or re.search(r"\b(tentative|expected|likely|estimated|targeting|eyeing|aiming)\b", t, re.I):
+        return "Tentative Date" if re.search(r"\b(tentative|targeting|eyeing|aiming)\b", t, re.I) else "Expected Date"
+    if re.search(r"\b(date\s+tba|tba)\b", rd, re.I):
+        return "Pending / Date TBA"
+    return "Officially Confirmed Date"
+
+
+def _content_similarity(a: str, b: str) -> float:
+    """Jaccard token overlap for duplicate detection across rewritten headlines."""
+    stop = {
+        "the", "and", "for", "with", "from", "that", "this", "into", "over", "after", "before",
+        "will", "has", "have", "are", "was", "new", "movie", "film", "official", "release", "date",
+        "announced", "confirmed", "update", "news", "says", "report", "reports",
+    }
+    ta = {w for w in _norm_cmp(a).split() if len(w) >= 3 and w not in stop}
+    tb = {w for w in _norm_cmp(b).split() if len(w) >= 3 and w not in stop}
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / float(len(ta | tb))
 
 
 _EVENT_LAUNCH_RE = re.compile(
@@ -769,14 +878,15 @@ def _resolve_update_status(
 _ALREADY_DONE_OR_RELEASED_RE = re.compile(
     r"\b("
     r"now\s+streaming|streaming\s+now|is\s+streaming|currently\s+streaming|available\s+to\s+stream|ott\s+released|"
-    r"out\s+now\s+on|now\s+available\s+on|begins?\s+streaming\s+today|"
-    r"hits?\s+theatr(?:e|es)\s+today|releases?\s+today|released\s+today|released\s+yesterday|released\s+this\s+week|"
-    r"in\s+theatr(?:e|es)\s+(?:now|today)|in\s+cinemas\s+(?:now|today)|out\s+now\s+in\s+(?:theatr(?:e|es)|cinemas)|"
-    r"song\s+out\s+now|lyric(?:al)?\s+video\s+out|full\s+album\s+out|album\s+out\s+now|single\s+out\s+now|"
+    r"out\s+now\s+on|now\s+available\s+on|begins?\s+streaming\s+today|all\s+episodes?\s+(?:now\s+)?streaming|"
+    r"season\s+\d+\s+(?:is\s+)?now\s+streaming|new\s+episodes?\s+streaming\s+now|episode\s+\d+\s+(?:is\s+)?(?:out\s+now|aired|released)|finale\s+(?:aired|out\s+now|released)|"
+    r"hits?\s+(?:theat(?:re|res|er|ers)|cinemas)\s+(?:now|today)|releases?\s+today|released\s+today|released\s+yesterday|released\s+this\s+week|"
+    r"in\s+theat(?:re|res|er|ers)\s+(?:now|today)|now\s+in\s+(?:theat(?:re|res|er|ers)|cinemas)|now\s+playing\s+in\s+(?:theat(?:re|res|er|ers)|cinemas)|in\s+cinemas\s+(?:now|today)|out\s+(?:now\s+)?in\s+(?:theat(?:re|res|er|ers)|cinemas)|"
+    r"song\s+out\s+now|lyric(?:al)?\s+video\s+out|full\s+album\s+out|album\s+out\s+now|single\s+out\s+now|soundtrack\s+out\s+now|ost\s+out\s+now|"
     r"teaser\s+out\s+now|trailer\s+out\s+now|official\s+(?:teaser|trailer|song|video)\s+(?:is\s+)?out(?:\s+now)?|watch\s+now|dropped\s+now|"
     r"shooting\s+completed|wraps?\s+(?:up\s+)?(?:shoot|filming)|filming\s+wraps?|wrapped\s+up|pack\s+up|"
     r"(?:first|1st|second|2nd|third|3rd|final)?\s*schedule\s+(?:completed|wrapped)|"
-    r"(?:was\s+|were\s+)?held\s+(?:yesterday|last\s+night|on)|took\s+place|concluded|winners?\s+announced|gala\s+held|awards?\s+held|festival\s+concluded|audio\s+launch\s+held|press\s+meet\s+held|wrapped\s+up\s+promotions?|"
+    r"(?:was\s+|were\s+)?held\s+(?:yesterday|last\s+night|on)|took\s+place|concluded|winners?\s+(?:announced|revealed|list)|award\s+ceremony\s+concluded|gala\s+held|awards?\s+held|festival\s+concluded|audio\s+launch\s+held|press\s+meet\s+held|wrapped\s+up\s+promotions?|"
     r"(?:event|key|show|launch|gala|awards?|festival|celebration|success\s+meet|pre[-\s]?release|press\s+meet)\s+highlights?|highlights?\s+out(?:\s+now)?|best\s+moments?|(?:event\s+)?(?:photos?|pics?|pictures?|clips?)\s+(?:out|released|viral|surface)|"
     r"celebrated\s+(?:yesterday|last\s+night|in)|already\s+released|already\s+held|already\s+completed|already\s+out|"
     r"graced\s+the|attended\s+the"
@@ -784,14 +894,15 @@ _ALREADY_DONE_OR_RELEASED_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Non-update noise (box office collections, reviews, trivia, flashbacks) — ALWAYS skip!
+# Non-update noise (box office collections, reviews, trivia, flashbacks, rankings/lists, biographies) — ALWAYS skip!
 _JUNK_CONTENT_RE = re.compile(
     r"\b("
     r"box\s+office\s+(?:collection|collections|verdict|report|numbers?|hit|flop|clash|day)|"
     r"bo\s+collection|day\s*\d+\s+collection|opening\s+day\s+collection|opening\s+weekend\s+(?:collection|gross)|"
     r"worldwide\s+gross|grosses?\s+rs|grossed\s+rs|crore\s+club|cross(?:es|ed)\s+rs\s*\d+|"
-    r"mints\s+rs|earns\s+rs|movie\s+review|film\s+review|ott\s+review|review:|hit\s+or\s+flop|"
-    r"ending\s+explained|climax\s+explained|spoiler[s]?|recap|throwback|"
+    r"mints\s+rs|earns\s+rs|movie\s+review|film\s+review|ott\s+review|series\s+review|episode\s+recap|review:|hit\s+or\s+flop|"
+    r"ending\s+explained|climax\s+explained|spoiler[s]?|recap|throwback|ranking|ranked|"
+    r"top\s+\d+\s+(?:movies?|films?|series|shows|songs|albums)|best\s+(?:movies?|films?|series|shows)\s+of|net\s+worth|biography|interview\s+with|"
     r"years\s+ago|months\s+ago|trivia|behind\s+the\s+scenes|bloopers|deleted\s+scene|full\s+movie\s+out"
     r")\b",
     re.IGNORECASE,
@@ -1281,10 +1392,23 @@ def _infer_meta_lang_and_country(
 
 
 def _extract_release_date(text: str) -> str:
+    t = text or ""
     for pat in _DATE_PATTERNS:
-        m = pat.search(text)
+        m = pat.search(t)
         if m:
             return m.group(1).strip().title()
+    # Preserve quarter/season/festival window + future year WITHOUT inventing a fake exact date!
+    win_m = re.search(
+        r"\b((?:summer|winter|spring|fall|autumn|early|mid|late|q[1-4]|diwali|onam|eid|pongal|christmas|sankranti|vishu|new\s+year)\s+20(?:2[7-9]|3\d))\b",
+        t,
+        re.IGNORECASE,
+    )
+    if win_m:
+        return f"{win_m.group(1).strip().title()} (Tentative)"
+    # Preserve bare future year (2027+) explicitly as Date TBA — never fabricate month/day!
+    yr_m = re.search(r"\b(?:in|for|release\s+in|releasing\s+in|slated\s+for|set\s+for|coming\s+in|scheduled\s+for)\s+(20(?:2[7-9]|3\d))\b", t, re.IGNORECASE)
+    if yr_m:
+        return f"{yr_m.group(1)} (Date TBA)"
     return ""
 
 
@@ -1308,14 +1432,95 @@ _GENERIC_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_VIDEO_GAME_RE = re.compile(
+    r"\b("
+    r"gta\s*(?:6|vi|5|v|4|iv|online|san\s+andreas|vice\s+city)?|grand\s+theft\s+auto|rockstar\s+games?|"
+    r"video\s+games?|gaming|gamer[s]?|playstation|ps5|ps4|xbox|nintendo|switch\s*2|steam(?:\s+deck)?|"
+    r"epic\s+games|ubisoft|ea\s+sports|activision|blizzard|capcom|bethesda|square\s+enix|sega|bandai\s+namco|"
+    r"call\s+of\s+duty|fortnite|minecraft|elden\s+ring|cyberpunk\s*2077|red\s+dead|assassin'?s\s+creed|"
+    r"zelda|mario\s+(?:kart|party|bros\s+game)|pokemon\s+(?:go|scarlet|violet|legends|game)|valorant|league\s+of\s+legends|"
+    r"hollow\s+knight|silksong|the\s+witcher\s*4|metal\s+gear|resident\s+evil\s+game|god\s+of\s+war\s+game|"
+    r"esports|e-sports|dlc|patch\s+notes|gameplay|console\s+(?:release|launch|version|exclusive)|pc\s+(?:release|version|port)|"
+    r"open[-\s]?world\s+game|single[-\s]?player|multiplayer|co[-\s]?op|battle\s+royale|game\s+pass|game\s+awards|goty|"
+    r"unreal\s+engine|ray\s+tracing|60\s*fps|30\s*fps|preorder\s+game|pre-order\s+bonus|fifa\s*2[4-9]|ea\s+fc\s*2[4-9]"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NON_CINEMA_TOPIC_RE = re.compile(
+    r"\b("
+    r"iphone|ipad|macbook|samsung\s+galaxy|android\s+update|ios\s+\d+|"
+    r"cricket|ipl\b|t20\s+world\s+cup|premier\s+league|nfl\b|nba\b|formula\s*1|\bf1\s+race|wwe\b|ufc\b|"
+    r"election[s]?|parliament|congress\s+party|stock\s+market|crypto|bitcoin|ethereum|"
+    r"manga\s+chapter|comic\s+issue|graphic\s+novel|podcast\s+episode"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_SCREEN_ADAPT_RE = re.compile(
+    r"\b(movie|film|cinema|live[-\s]?action\s+(?:movie|film|series|adaptation)|animated\s+(?:movie|film)|web\s+series|tv\s+series|ott|netflix|prime\s+video|jiohotstar|disney\+|hbo|max|apple\s+tv\+|theatr(?:e|es))\b",
+    re.IGNORECASE,
+)
+
+_HARD_GAMING_ONLY_RE = re.compile(
+    r"\b(gta\s*(?:6|vi|5|v|online)|grand\s+theft\s+auto|rockstar\s+games?|ps5|ps4|xbox|nintendo|switch\s*2|steam(?:\s+deck)?|gameplay|dlc|patch\s+notes|console\s+release|single[-\s]?player|multiplayer|game\s+pass|esports|goty)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_non_cinema_item(text: str) -> bool:
+    """Strictly block video games (e.g. GTA 6, PS5, Xbox, DLC) and non-cinema news.
+    Allow a game franchise ONLY when explicitly announcing a movie/film/series adaptation
+    with ZERO gameplay/console/Rockstar/DLC keywords."""
+    t = text or ""
+    if _HARD_GAMING_ONLY_RE.search(t):
+        # Block GTA 6 / consoles / gameplay unless unmistakably a movie adaptation with NO game-launch words
+        if re.search(r"\b(movie\s+adaptation|film\s+adaptation|live[-\s]?action\s+(?:movie|film|series)|animated\s+movie)\b", t, re.I) and not re.search(r"\b(gameplay|dlc|patch|console|ps5|ps4|xbox|steam|single[-\s]?player|multiplayer|game\s+pass)\b", t, re.I):
+            return False
+        return True
+    if _VIDEO_GAME_RE.search(t):
+        if _EXPLICIT_SCREEN_ADAPT_RE.search(t) and re.search(r"\b(adaptation|movie|film|series|directed\s+by|starring|cast\s+in)\b", t, re.I):
+            return False
+        return True
+    if _NON_CINEMA_TOPIC_RE.search(t):
+        if _EXPLICIT_SCREEN_ADAPT_RE.search(t) and re.search(r"\b(biopic|movie|film|series|documentary)\b", t, re.I):
+            return False
+        return True
+    return False
+
+
+def _is_stale_pub_date(pub_date_str: str, headline: str = "") -> bool:
+    """Reject stale RSS articles (>90 days old) unless explicitly dated 2027+ or still pending/postponed."""
+    raw = (pub_date_str or "").strip()
+    if not raw:
+        return False
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        age_days = (_ist_now() - dt.astimezone(_IST_TZ)).days
+    except Exception:
+        return False
+    if age_days <= 90:
+        return False
+    h = headline or ""
+    if re.search(r"\b20(?:2[7-9]|3\d)\b", h):
+        return False
+    if _PENDING_RE.search(h) or _VERIFIED_POSTPONED_RE.search(h):
+        return False
+    return True
+
+
 _CINEMA_RELEVANCE_RE = re.compile(
     r"\b("
     r"movie|film|cinema|ott|netflix|prime\s+video|amazon\s+prime|jiohotstar|hotstar|jiocinema|sonyliv|zee5|aha|sun\s*nxt|manoramamax|"
-    r"streaming|theatr(?:e|es)|release(?:d|s|ing)?|teaser|trailer|song|songs|soundtrack|ost|album|single|"
-    r"box\s+office|first\s+look|poster|director|actor|actress|cast|sequel|remake|biopic|series|season|web\s+series|"
-    r"apple\s+tv|hulu|disney|hbo|max|mubi|peacock|paramount|lionsgate|bollywood|mollywood|kollywood|tollywood|sandalwood|hollywood|k-?drama|anime|"
-    r"audio\s+launch|music\s+launch|movie\s+launch|pre[-\s]?release|press\s+meet|fan\s+meet|promotions?|"
-    r"silver\s+jubilee|celebration|anniversary|success\s+meet|award|oscars?|filmfare|siima|iifa|bafta|golden\s+globe|festival|cannes|iffi|iffk|sundance|tiff|venice|berlinale|breaking"
+    r"streaming\s+(?:on|from|date|rights)|theatr(?:e|es|ical)|(?:movie|film|ott|song|teaser|trailer)\s+(?:release|teaser|trailer|album|soundtrack|ost|date)|"
+    r"box\s+office|first\s+look|poster|director|actor|actress|cast|sequel|remake|biopic|web\s+series|tv\s+series|season\s+\d+|"
+    r"apple\s+tv|hulu|disney\+?|hbo\s+max|mubi|peacock|paramount\+?|lionsgate|bollywood|mollywood|kollywood|tollywood|sandalwood|hollywood|k-?drama|anime|"
+    r"audio\s+launch|music\s+launch|movie\s+launch|pre[-\s]?release|press\s+meet|fan\s+meet|movie\s+promotions?|promotional\s+tour|"
+    r"silver\s+jubilee|success\s+(?:celebration|meet)|(?:50|100)\s*days?\s+celebration|movie\s+anniversary|"
+    r"national\s+film\s+awards?|oscars?|filmfare|siima|iifa|bafta|golden\s+globes?|film\s+festival|cannes|iffi|iffk|sundance|tiff|venice\s+film|berlinale|"
+    r"in\s+production|goes\s+on\s+floors|principal\s+photography|shooting\s+(?:begins?|starts?|underway|schedule)|first\s+single|lyric(?:al)?\s+video"
     r")\b",
     re.IGNORECASE,
 )
@@ -1464,6 +1669,8 @@ def _dedup_bucket(category: str = "", global_state: str = "", domain: str = "", 
         return "trailer"
     if c == "song":
         return "music"
+    if c == "series":
+        return "series_dated" if has_date else "series_pending"
     if c in _EVENT_CATEGORIES:
         return "events_dated" if has_date else "events_pending"
     if c == "production":
@@ -1491,12 +1698,43 @@ def _canonical_dedup_sig(item: dict) -> str:
 
 
 def _corroborate_sources(items: list[dict]) -> None:
-    """Count distinct independent outlets covering the same (entity, bucket) across fetched batch."""
+    """Count distinct independent outlets covering the same (entity, bucket) across fetched batch,
+    AND detect genuine cross-source conflicts (different confirmed dates or postponed vs confirmed).
+    Conflicting items are marked verification_conflict=True so the bot HOLDS them instead of guessing!"""
     sig_sources: dict[str, set[str]] = {}
+    ed_records: dict[str, list[dict]] = {}
     for it in items:
         sig = _canonical_dedup_sig(it)
         src = str(it.get("source_name") or "").strip().lower() or "unknown"
         sig_sources.setdefault(sig, set()).add(src)
+        ent = _canonical_entity_key(str(it.get("title") or it.get("headline") or ""), item=it)
+        dom = _classify_domain(str(it.get("category") or "upcoming"), str(it.get("headline") or ""), is_ott=(str(it.get("category") or "") == "ott"))
+        if ent and dom in ("theatrical", "ott", "series", "events"):
+            ed_records.setdefault(f"{ent}::{dom}", []).append(it)
+    for ed_key, group in ed_records.items():
+        if len(group) < 2:
+            continue
+        dated_months: dict[str, set[str]] = {}
+        states_seen: set[str] = set()
+        for g in group:
+            g_tier = _extract_source_tier(str(g.get("source_name") or ""), str(g.get("url") or ""))
+            if g_tier not in ("official", "reliable"):
+                continue
+            g_st = str(g.get("global_state") or "")
+            if g_st in ("upcoming", "postponed"):
+                states_seen.add(g_st)
+            rd = str(g.get("release_date") or "")
+            if _has_confirmed_date(rd) and "tba" not in rd.lower():
+                dt_obj, has_yr = _infer_date_with_year(rd, str(g.get("headline") or ""))
+                if dt_obj and has_yr:
+                    ym_key = f"{dt_obj.year}-{dt_obj.month:02d}"
+                    dated_months.setdefault(ym_key, set()).add(str(g.get("source_name") or "").lower())
+        # Conflict if reliable/official outlets report DIFFERENT release months/years (without one clearly postponed!)
+        has_conflict = (len(dated_months) >= 2 and "postponed" not in states_seen)
+        if has_conflict:
+            for g in group:
+                g["verification_conflict"] = True
+                g["conflict_reason"] = f"conflicting_dates:{','.join(sorted(dated_months.keys()))}"
     for it in items:
         sig = _canonical_dedup_sig(it)
         srcs = sig_sources.get(sig) or set()
@@ -1519,11 +1757,15 @@ def verify_update_before_publish(
     rel_date = str(v.get("release_date") or "").strip()
     src_name = str(v.get("source_name") or "").strip()
 
-    # 1. Source-supported non-empty title & headline
+    # 1. Source-supported non-empty title & headline + strict cinema-only gate (NO video games like GTA 6!)
     if not title or len(title) < 2 or not headline:
         return False, "empty_title_or_headline", v
+    if _is_non_cinema_item(f"{title} {headline} {v.get('overview') or ''}"):
+        return False, "non_cinema_or_game", v
     if _JUNK_CONTENT_RE.search(headline):
         return False, "junk_non_update_content", v
+    if _is_stale_pub_date(str(v.get("source_pub_date") or ""), headline):
+        return False, "stale_article", v
 
     # 2. Valid source URL (must be http/https) and verified source tier
     parsed_url = urlparse(url)
@@ -1615,17 +1857,35 @@ def verify_update_before_publish(
             elif d_has_yr or not bool(_PENDING_RE.search(headline)):
                 return False, f"upcoming_date_past:{d_obj.isoformat()}", v
 
-    # 9. Valid final status strictly in ('upcoming', 'pending', 'postponed')
+    # 9. Valid final status strictly in ('upcoming', 'pending', 'postponed') + cross-source conflict HOLD
+    if v.get("verification_conflict"):
+        return False, f"held_conflict:{v.get('conflict_reason') or 'source_mismatch'}", v
     if v.get("global_state") not in ("upcoming", "pending", "postponed"):
         return False, "invalid_global_state", v
 
-    # 10. Cross-outlet & cross-category duplicate check (allows distinct new developments!)
+    # 9b. Strict Awards classification rule:
+    # Winners Announced => BLOCK! Nominations Announced => 'Award Result Pending' (NEVER generic Pending!)
+    if raw_cat == "awards":
+        aw_type, aw_status, aw_block = _detect_award_classification(headline)
+        if aw_block:
+            v["lifecycle_status"] = "COMPLETED"
+            return False, "released:awards_winners_announced", v
+        v["update_type"] = aw_type
+        v["award_status"] = aw_status
+    elif raw_cat == "series":
+        v["update_type"] = _detect_series_classification(headline, str(v.get("release_date") or ""), v["global_state"] == "postponed")
+
+    # 10. Cross-outlet, URL & Content-Similarity duplicate check (allows distinct new developments!)
     dedup_sig = _canonical_dedup_sig(v)
     v["dedup_sig"] = dedup_sig
     if batch_sigs is not None and dedup_sig in batch_sigs:
         return False, "duplicate_in_batch", v
+    norm_url = url.split("#", 1)[0].split("?", 1)[0].rstrip("/").lower()
     if recent_posted:
         for rec in recent_posted:
+            rec_url = str(rec.get("url") or "").split("#", 1)[0].split("?", 1)[0].rstrip("/").lower()
+            if norm_url and rec_url and norm_url == rec_url:
+                return False, "duplicate_same_url", v
             rec_cat = str(rec.get("category") or "upcoming")
             rec_title = str(rec.get("title") or "")
             rec_overview = str(rec.get("overview") or "")
@@ -1643,12 +1903,18 @@ def verify_update_before_publish(
             rec_sig = f"{rec_entity}::{_dedup_bucket(rec_cat, rec_state, rec_dom, has_date=rec_has_dt)}" if rec_entity else ""
             if rec_sig and rec_sig == dedup_sig:
                 return False, "duplicate_recent_posted", v
+            # Content-similarity check for same domain/rewritten headlines
+            if rec_dom == domain and rec_title and _content_similarity(headline, f"{rec_title} {rec_overview[:160]}") >= 0.72:
+                return False, "duplicate_similar_content", v
 
     # Mandatory 8-status mapping: separate release lifecycle_status vs production_status!
     v["lifecycle_status"] = (
         "POSTPONED"
         if v["global_state"] == "postponed"
         else ("UPCOMING" if v["global_state"] == "upcoming" else "PENDING / TBA")
+    )
+    v["date_precision"] = _classify_date_precision(
+        str(v.get("release_date") or ""), headline, conf_tier, v["global_state"] == "postponed"
     )
     prod_st = _detect_production_status(f"{headline} {v.get('overview') or ''}", raw_cat)
     if prod_st:
@@ -2162,7 +2428,11 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 continue
             source_name = _extract_source_name(raw_title)
             headline = _strip_source_suffix(unescape(raw_title))
+            if _is_non_cinema_item(headline):
+                continue
             if not _CINEMA_RELEVANCE_RE.search(headline):
+                continue
+            if _is_stale_pub_date(pub_date, headline):
                 continue
             platform = _detect_platforms(headline)
             release_date = _extract_release_date(headline)
@@ -2190,7 +2460,7 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
             prod_house = _extract_production_house(headline)
             prod_stage = _detect_production_stage(headline)
             shoot_plan = _extract_shoot_plan(headline)
-            music_sub = _detect_music_subtype(headline) if (category == "song" or re.search(r"\b(song|single|lyric(?:al)?\s+video|music\s+album|full\s+album|ost|bgm|music\s+rights|music\s+director|singer)\b", headline, re.I)) else ""
+            music_sub = _detect_music_subtype(headline) if (category == "song" or re.search(r"\b(movie\s+song|first\s+single|second\s+single|lyric(?:al)?\s+video|music\s+album|full\s+album|soundtrack|ost|bgm|music\s+rights|music\s+director|playback\s+singer)\b", headline, re.I)) else ""
             event_sub = _detect_event_subtype(headline)
             event_status = _detect_event_status(headline) if (event_sub or category in ("events", "celebrations", "awards", "festivals")) else ""
             event_info = _extract_event_details(headline) if (event_sub or category in ("events", "celebrations", "awards", "festivals")) else {"venue": "", "chief_guest": "", "event_date": ""}
@@ -2199,6 +2469,11 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
             is_celebration = category == "celebrations" or bool(_CELEBRATION_RE.search(headline))
             is_promotion = category == "promotions" or bool(_PROMOTIONS_RE.search(headline))
             is_event = category == "events" or (bool(_EVENT_LAUNCH_RE.search(headline)) and not is_promotion)
+            is_series = category == "series" or (bool(_SERIES_RE.search(headline)) and not is_award and not is_festival)
+            if is_award:
+                _, _, aw_block = _detect_award_classification(headline)
+                if aw_block:
+                    continue
             is_breaking = category == "breaking" or bool(_BREAKING_RE.search(headline))
             is_actor_next = category == "actors" or (bool(act_names) and bool(_ACTOR_NEXT_SIGNAL_RE.search(headline)) and not is_dir_update)
             expected_shoot = _extract_expected_shoot_date(headline)
@@ -2218,6 +2493,8 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 if is_promotion
                 else "events"
                 if is_event
+                else "series"
+                if (is_series and not is_ott_item)
                 else "director"
                 if (is_dir_update and dir_name)
                 else "actors"
@@ -2236,7 +2513,7 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 if is_postponed
                 else "pending"
                 if is_pending
-                else category if category in ("teaser", "trailer", "upcoming", "breaking", "actors", "promotions") else "upcoming"
+                else category if category in ("teaser", "trailer", "upcoming", "series", "breaking", "actors", "promotions") else "upcoming"
             )
             default_plat = (
                 event_sub or "Award Function"
@@ -2305,6 +2582,7 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 "event_subtype": event_sub,
                 "event_status": event_status,
                 "event_venue": event_info.get("venue", ""),
+                "event_location": event_info.get("location", ""),
                 "chief_guest": event_info.get("chief_guest", ""),
                 "source_name": source_name,
                 "headline": headline,
@@ -2453,6 +2731,68 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
                 "og_language": og_lang,
                 "country_flag": country_flag,
             })
+
+    # Also discover strictly future Worldwide Web/TV Series (2027–2032) via TMDB /discover/tv
+    tv_url = (
+        f"https://api.themoviedb.org/3/discover/tv?api_key={TMDB_API_KEY}"
+        f"&sort_by=popularity.desc&first_air_date.gte={tomorrow_iso}"
+        f"&first_air_date.lte={end_future_iso}"
+    )
+    try:
+        async with session.get(tv_url, timeout=aiohttp.ClientTimeout(total=10)) as tv_resp:
+            if tv_resp.status == 200:
+                tv_data = await tv_resp.json()
+                for s in (tv_data.get("results") or [])[:10]:
+                    sid = s.get("id")
+                    if not sid:
+                        continue
+                    air = str(s.get("first_air_date") or "").strip()
+                    if air and air < tomorrow_iso:
+                        continue
+                    stitle = str(s.get("name") or "").strip()
+                    if not stitle:
+                        continue
+                    syear = air[:4] if len(air) >= 4 else ""
+                    pp = s.get("poster_path") or ""
+                    sposter = f"https://image.tmdb.org/t/p/w500{pp}" if pp else ""
+                    orig_lang = str(s.get("original_language") or "en").strip().lower()
+                    slang_name = _TMDB_LANG_NAMES.get(orig_lang, "English")
+                    s_flag = _TMDB_LANG_COUNTRY.get(orig_lang, "🌐 International")
+                    out.append({
+                        "update_key": _make_update_key("series", f"tmdb_tv_{sid}"),
+                        "category": "series",
+                        "global_state": "upcoming" if bool(air) else "pending",
+                        "update_type": "Release Date Confirmed" if bool(air) else "Pending",
+                        "is_rumour": False,
+                        "is_postponed": False,
+                        "is_pending": not bool(air),
+                        "conf_tier": "confirmed",
+                        "ott_status": "",
+                        "release_state": "",
+                        "production_house": "",
+                        "production_stage": "",
+                        "shoot_plan": "",
+                        "expected_shoot_date": "",
+                        "music_subtype": "",
+                        "source_name": "TMDB",
+                        "headline": f"{stitle} Series ({syear})" if syear else f"{stitle} Series",
+                        "title": stitle,
+                        "movie_query": f"{stitle} {syear}".strip(),
+                        "platform": "TV / Web Series",
+                        "release_date": air or "Date Pending / TBA",
+                        "url": f"https://www.themoviedb.org/tv/{sid}",
+                        "poster": sposter,
+                        "overview": str(s.get("overview") or "").strip(),
+                        "rating": round(float(s.get("vote_average") or 0), 1) or None,
+                        "imdb_id": "",
+                        "lb_url": "",
+                        "year": syear,
+                        "languages": slang_name,
+                        "og_language": slang_name,
+                        "country_flag": s_flag,
+                    })
+    except Exception:
+        pass
     return out
 
 
@@ -2466,7 +2806,7 @@ async def fetch_live_release_updates(limit: int = 24) -> list[dict]:
         cat_k = str(item.get("category") or "upcoming")
         buckets.setdefault(cat_k, []).append(item)
     ordered_cats = [
-        "ott", "upcoming", "director", "actors", "postponed", "pending",
+        "ott", "series", "upcoming", "director", "actors", "postponed", "pending",
         "production", "song", "events", "celebrations", "awards", "festivals",
         "promotions", "breaking", "teaser", "trailer", "rumour",
     ]
@@ -2642,10 +2982,12 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
     event_sub = str(item.get("event_subtype") or "").strip() or _meta_val(r"Event:\s*([^\n|]+)") or (_detect_event_subtype(combined_txt) if cat in ("events", "celebrations", "awards", "festivals") else "")
     event_status = str(item.get("event_status") or "").strip() or _meta_val(r"Event Status:\s*([^\n|]+)") or (_detect_event_status(combined_txt) if (event_sub or cat in ("events", "celebrations", "awards", "festivals")) else "")
     event_venue = str(item.get("event_venue") or "").strip() or _meta_val(r"Venue:\s*([^\n|]+)")
+    event_location = str(item.get("event_location") or "").strip() or _meta_val(r"Location:\s*([^\n|]+)")
     chief_guest = str(item.get("chief_guest") or "").strip() or _meta_val(r"Chief Guest:\s*([^\n|]+)")
-    if (event_sub or cat in ("events", "celebrations", "awards", "festivals")) and (not event_venue or not chief_guest):
+    if (event_sub or cat in ("events", "celebrations", "awards", "festivals")) and (not event_venue or not chief_guest or not event_location):
         ev_det = _extract_event_details(combined_txt)
         event_venue = event_venue or ev_det.get("venue", "")
+        event_location = event_location or ev_det.get("location", "")
         chief_guest = chief_guest or ev_det.get("chief_guest", "")
     source_name = str(item.get("source_name") or "").strip() or _meta_val(r"Source:\s*([^\n|]+)")
 
@@ -2679,7 +3021,7 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
     if is_ott:
         ott_key, ott_badge = _detect_ott_status(combined_txt, platform_raw if platform_raw.lower() not in ("official ott", "ott") else "", is_postponed, conf_tier, rel_date_raw)
 
-    if cat in ("events", "celebrations", "awards", "festivals", "promotions", "breaking", "actors", "director", "production", "song", "teaser", "trailer"):
+    if cat in ("events", "celebrations", "awards", "festivals", "promotions", "breaking", "actors", "director", "production", "song", "teaser", "trailer", "series"):
         eff_cat = cat
     elif is_ott:
         eff_cat = "ott"
@@ -2697,8 +3039,13 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
     else:
         header = f"<b>{cat_emoji} {fmt(f'{cat_name.upper()} · {state_label}')}</b>"
 
-    # Confirmation status badge (strictly separates Rumour / Discussion / Plan / Report / Officially Confirmed)
-    if event_status in ("Event Cancelled", "Event Postponed"):
+    # Confirmation status badge (strictly obeys Awards Nomination rule & Rumour/Tentative separation!)
+    aw_type = str(item.get("update_type") or "").strip()
+    aw_status = str(item.get("award_status") or "").strip()
+    date_prec = str(item.get("date_precision") or "").strip()
+    if eff_cat == "awards" and aw_status == "Award Result Pending":
+        status_badge = f"<b>🏅 {fmt('AWARD RESULT PENDING')}</b>"
+    elif event_status in ("Event Cancelled", "Event Postponed"):
         ev_emoji = "❌" if event_status == "Event Cancelled" else "🔄"
         status_badge = f"<b>{ev_emoji} {fmt(event_status.upper())}</b>"
     elif conf_tier in ("rumour", "discussion", "plan", "report"):
@@ -2714,7 +3061,7 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
         else:
             status_badge = f"<b>⏳ {fmt('PENDING / DATE TBA')}</b>"
     else:
-        status_badge = f"<b>✅ {fmt('OFFICIALLY CONFIRMED')}</b>"
+        status_badge = f"<b>✅ {fmt(date_prec.upper() if date_prec else 'OFFICIALLY CONFIRMED')}</b>"
 
     langs_val = str(item.get("languages") or "").strip()
     og_val = str(item.get("og_language") or "").strip()
@@ -2743,11 +3090,12 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
     ]
     if is_unconfirmed_project:
         lines.append(f"<i>⚠️ {fmt('NOT A CONFIRMED PROJECT')}</i>")
+    display_utype = aw_type if aw_type else state_label
     lines.extend([
         title_line,
         "",
         f"<b>◈</b>  {fmt('Category')}: <b>{cat_emoji} {escape(cat_name)}</b>",
-        f"<b>◈</b>  {fmt('Update Type')}: <b>{state_icon} {fmt(state_label)}</b>",
+        f"<b>◈</b>  {fmt('Update Type')}: <b>{state_icon} {escape(display_utype)}</b>",
         f"<b>◈</b>  {status_label}: {status_badge}",
         f"<b>◈</b>  {fmt('Industry')}: <b>{escape(industry_label)}</b>",
     ])
@@ -2774,6 +3122,8 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
         lines.append(f"<b>◈</b>  {fmt('Event Date')}: <b>{escape(ev_date_val)}</b>")
         if event_venue:
             lines.append(f"<b>◈</b>  {fmt('Venue')}: <b>{escape(event_venue)}</b>")
+        if event_location and event_location.lower() not in event_venue.lower():
+            lines.append(f"<b>◈</b>  {fmt('Location')}: <b>{escape(event_location)}</b>")
         if chief_guest:
             lines.append(f"<b>◈</b>  {fmt('Chief Guest')}: <b>{escape(chief_guest)}</b>")
         if event_status:
@@ -2835,6 +3185,9 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
         lines.append(f"<b>◈</b>  {fmt('IMDb')}: <b>{rating_val} / 10</b>")
     if source_name:
         lines.append(f"<b>◈</b>  {fmt('Source')}: <b>{escape(source_name)}</b>")
+    pub_date_disp = str(item.get("source_pub_date") or "").strip()
+    if pub_date_disp:
+        lines.append(f"<b>◈</b>  {fmt('News Date')}: <b>{escape(pub_date_disp[:22])}</b>")
 
     footer = f"\n\n<i>— {escape(BRAND_NAME)} · @{escape(BOT_USERNAME or 'multivoxbot')}</i>" if not is_dm else ""
     body = "\n".join(lines)
@@ -3194,6 +3547,215 @@ async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> None:
     await bot.send_message(chat_id=target, text=caption, reply_markup=kb, disable_web_page_preview=False)
 
 
+async def _fetch_article_context(session: aiohttp.ClientSession, url: str) -> dict:
+    """Open original news article URL to inspect full body text, meta tags & JSON-LD datePublished
+    (never relying on Google News RSS headline alone!). Returns safely on timeouts or paywalls."""
+    out = {"opened": False, "final_url": url, "body": "", "pub_date": "", "desc": ""}
+    if not url or not url.startswith(("http://", "https://")):
+        return out
+    try:
+        async with session.get(
+            url,
+            headers={**_HEADERS, "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5"},
+            allow_redirects=True,
+            timeout=aiohttp.ClientTimeout(total=7),
+        ) as resp:
+            if resp.status != 200:
+                return out
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "html" not in ctype and "text" not in ctype:
+                return out
+            raw = await resp.content.read(250_000)
+            html_txt = raw.decode("utf-8", errors="ignore")
+            out["final_url"] = str(resp.url)
+            out["opened"] = True
+            # Extract publication date from JSON-LD or OpenGraph meta tags
+            pd_m = re.search(
+                r'(?:"datePublished"|property=["\']article:published_time["\']\s+content=)[^0-9]{0,20}(20\d{2}-\d{2}-\d{2})',
+                html_txt,
+                re.IGNORECASE,
+            )
+            if pd_m:
+                out["pub_date"] = pd_m.group(1)
+            # Extract meta description
+            md_m = re.search(
+                r'<meta[^>]+(?:name=["\']description["\']|property=["\']og:description["\'])[^>]+content=["\']([^"\']{15,400})["\']',
+                html_txt,
+                re.IGNORECASE,
+            )
+            if md_m:
+                out["desc"] = unescape(md_m.group(1)).strip()
+            # Strip script/style/noscript tags and extract readable body excerpt
+            cleaned = re.sub(r"<(?:script|style|noscript|svg|nav|footer)[^>]*>.*?</(?:script|style|noscript|svg|nav|footer)>", " ", html_txt, flags=re.I | re.S)
+            cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+            cleaned = re.sub(r"\s+", " ", unescape(cleaned)).strip()
+            out["body"] = cleaned[:2500]
+    except Exception as exc:
+        logger.debug("Article fetch skip (%s): %s", url[:60], exc)
+    return out
+
+
+async def _live_verify_before_post(session: aiohttp.ClientSession, item: dict) -> tuple[bool, str]:
+    """BOT SELF-CHECK before Telegram publishing:
+    1) Rejects video games / non-cinema items immediately.
+    2) Checks permanent released_registry so already-released/cancelled items NEVER re-appear.
+    3) Opens the ORIGINAL ARTICLE URL (never relying on RSS headline alone!) to verify full body text,
+       publication date, terminal statuses, and hidden 'already released/streaming' clues.
+    4) If TMDB_API_KEY is configured, checks exact TMDB release date & watch/providers availability.
+    5) Always runs a live Google News RSS cross-check on the exact title."""
+    title = str(item.get("title") or "").strip()
+    mq = str(item.get("movie_query") or title).strip()
+    cat = str(item.get("category") or "upcoming").lower()
+    domain = str(item.get("validation_domain") or _classify_domain(cat, str(item.get("headline") or ""), is_ott=(cat == "ott")))
+    headline = str(item.get("headline") or "")
+    item_url = str(item.get("url") or "").strip()
+    target_plat = _detect_platforms(str(item.get("platform") or "")).lower()
+    today = _ist_today()
+    ent_key = _canonical_entity_key(title or headline, item=item)
+
+    if _is_non_cinema_item(f"{title} {headline}"):
+        return False, "non_cinema_or_game"
+
+    # 0) Check permanent released_registry first (independent domain: theatrical vs ott vs series vs music vs events)
+    if ent_key:
+        try:
+            reg_st = await is_entity_released(ent_key, domain)
+            if reg_st:
+                return False, f"already_in_released_registry:{reg_st.lower()}"
+        except Exception:
+            pass
+
+    # 1) Open original article (skip TMDB canonical URLs) to inspect body text & datePublished
+    if item_url and not item_url.startswith("https://www.themoviedb.org/"):
+        art = await _fetch_article_context(session, item_url)
+        if art.get("opened"):
+            item["article_verified"] = True
+            if art.get("final_url"):
+                item["final_source_url"] = art["final_url"]
+            art_pub = str(art.get("pub_date") or "")
+            if art_pub and not item.get("source_pub_date"):
+                item["source_pub_date"] = art_pub
+            if art_pub and _is_stale_pub_date(art_pub, headline):
+                return False, "article_stale_pub_date"
+            check_blob = f"{art.get('desc') or ''} {art.get('body') or ''}"[:1800]
+            if check_blob:
+                # Only reject on article body if it strongly concerns THIS item (title tokens appear in body)
+                norm_t = _norm_cmp(title or mq)
+                norm_b = _norm_cmp(check_blob)
+                if norm_t and (norm_t in norm_b or any(len(w) >= 5 and w in norm_b for w in norm_t.split()[:2])):
+                    if _HARD_GAMING_ONLY_RE.search(f"{title} {art.get('desc') or ''}") and _is_non_cinema_item(f"{title} {art.get('desc') or ''}"):
+                        return False, "article_body_game_or_non_cinema"
+                    term_body = _detect_terminal_status(art.get("desc") or "")
+                    if term_body:
+                        return False, f"article_{term_body.lower()}"
+                    if domain == "ott" and _OTT_RELEASED_RE.search(art.get("desc") or ""):
+                        return False, "article_already_streaming"
+                    if domain == "events" and not item.get("event_venue"):
+                        ev_det = _extract_event_details(check_blob)
+                        if ev_det.get("venue"):
+                            item["event_venue"] = ev_det["venue"]
+                        if ev_det.get("location") and not item.get("event_location"):
+                            item["event_location"] = ev_det["location"]
+                    if cat == "awards":
+                        _, _, aw_blk = _detect_award_classification(f"{headline} {art.get('desc') or ''}")
+                        if aw_blk:
+                            return False, "article_awards_winners_announced"
+                    if domain not in ("ott", "projects") and _ALREADY_DONE_OR_RELEASED_RE.search(art.get("desc") or ""):
+                        if not _extract_postponement_evidence(f"{headline} {art.get('desc') or ''}")[0]:
+                            return False, "article_already_released_or_completed"
+
+    # Skip heavy live movie-release query only for pure director/actor collaboration announcements without movie title
+    is_collab_only = cat in ("director", "actors") and not item.get("movie_query")
+
+    # A) Live TMDB check (when API key is set and item is a movie/OTT/project with a title)
+    if TMDB_API_KEY and mq and not is_collab_only and cat not in ("awards", "festivals"):
+        try:
+            s_url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={quote(mq)}"
+            async with session.get(s_url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    for m in (data.get("results") or [])[:3]:
+                        m_title = str(m.get("title") or "")
+                        if _norm_cmp(m_title) != _norm_cmp(mq):
+                            continue
+                        tid = m.get("id")
+                        m_rel = str(m.get("release_date") or "").strip()
+                        if m_rel and domain in ("theatrical", "music"):
+                            try:
+                                m_dt = datetime.date.fromisoformat(m_rel)
+                                if m_dt <= today:
+                                    return False, f"tmdb_already_released:{m_rel}"
+                            except ValueError:
+                                pass
+                        if tid and domain == "ott":
+                            prov = await _fetch_tmdb_providers(session, int(tid))
+                            if prov:
+                                prov_low = prov.lower()
+                                if (not target_plat) or any(tok.strip() in prov_low for tok in target_plat.split("/") if tok.strip()):
+                                    return False, f"tmdb_already_streaming:{prov}"
+                        if tid:
+                            d_url = f"https://api.themoviedb.org/3/movie/{tid}?api_key={TMDB_API_KEY}"
+                            async with session.get(d_url, timeout=aiohttp.ClientTimeout(total=6)) as d_resp:
+                                if d_resp.status == 200:
+                                    det = await d_resp.json()
+                                    st_val = str(det.get("status") or "").lower()
+                                    if st_val in ("canceled", "cancelled"):
+                                        return False, "tmdb_cancelled"
+                                    if st_val == "released" and domain == "theatrical":
+                                        return False, "tmdb_status_released"
+                        break
+        except Exception as exc:
+            logger.debug("Live TMDB verify skip: %s", exc)
+
+    # B) Live Google News RSS cross-check (works even without TMDB_API_KEY!)
+    norm_ent = _norm_cmp(mq)
+    if norm_ent and len(norm_ent) >= 3 and not is_collab_only:
+        try:
+            if domain == "ott":
+                q = f'"{mq}" ("now streaming" OR "streaming now" OR "available to stream" OR "out now on" OR "OTT released")'
+            elif domain == "events":
+                q = f'"{mq}" ("held yesterday" OR "concluded" OR "took place" OR "highlights out" OR "event cancelled")'
+            elif domain == "music":
+                q = f'"{mq}" ("song out now" OR "teaser out now" OR "trailer out now" OR "watch now" OR "already released")'
+            else:
+                q = f'"{mq}" ("in theatres now" OR "hits theatres today" OR "box office collection" OR "movie review" OR "released on" OR "cancelled" OR "shelved" OR "abandoned")'
+            rss_url = f"https://news.google.com/rss/search?q={quote(q)}&hl=en-IN&gl=IN&ceid=IN:en"
+            async with session.get(rss_url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status == 200:
+                    xml_bytes = await resp.read()
+                    root = ET.fromstring(xml_bytes)
+                    for r_item in root.findall(".//item")[:6]:
+                        r_title = _strip_source_suffix(unescape((r_item.findtext("title") or "").strip()))
+                        r_pub = (r_item.findtext("pubDate") or "").strip()
+                        if norm_ent not in _norm_cmp(r_title):
+                            continue
+                        if _is_non_cinema_item(r_title):
+                            return False, "live_rss_non_cinema_or_game"
+                        term_st = _detect_terminal_status(r_title)
+                        if term_st:
+                            return False, f"live_rss_{term_st.lower()}"
+                        # Skip very old unrelated articles from prior movies/remakes with the same name (>180 days old)
+                        if r_pub:
+                            try:
+                                r_dt = parsedate_to_datetime(r_pub)
+                                if r_dt.tzinfo is None:
+                                    r_dt = r_dt.replace(tzinfo=datetime.timezone.utc)
+                                if (_ist_now() - r_dt.astimezone(_IST_TZ)).days > 180:
+                                    continue
+                            except Exception:
+                                pass
+                        if domain == "ott" and _OTT_RELEASED_RE.search(r_title):
+                            return False, "live_rss_already_streaming"
+                        if domain != "ott" and (_ALREADY_DONE_OR_RELEASED_RE.search(r_title) or _JUNK_CONTENT_RE.search(r_title)):
+                            # Ignore future-dated postponement headlines
+                            if not _extract_postponement_evidence(r_title)[0]:
+                                return False, "live_rss_already_released_or_completed"
+        except Exception as exc:
+            logger.debug("Live RSS verify skip: %s", exc)
+
+    return True, "ok"
+
+
 async def post_new_updates_to_channel(
     bot: Bot,
     force: bool = False,
@@ -3235,6 +3797,26 @@ async def post_new_updates_to_channel(
         )
         if not ok:
             logger.debug("Skipped update (%s): %s", skip_reason, str(it.get("title") or "")[:60])
+            dec = "held" if skip_reason.startswith("held_") else ("duplicate" if skip_reason.startswith("duplicate_") else "rejected")
+            try:
+                await record_verification_event(
+                    str(it.get("update_key") or ""),
+                    str(it.get("title") or ""),
+                    str(it.get("category") or ""),
+                    dec,
+                    skip_reason,
+                    source_name=str(it.get("source_name") or ""),
+                    url=str(it.get("url") or ""),
+                    release_date=str(it.get("release_date") or ""),
+                    lifecycle_status=str(verified_it.get("lifecycle_status") or ""),
+                )
+                if skip_reason.startswith(("released:", "cancelled", "shelved", "abandoned")):
+                    ek = _canonical_entity_key(str(it.get("title") or ""), item=it)
+                    dom = str(verified_it.get("validation_domain") or _classify_domain(str(it.get("category") or ""), str(it.get("headline") or "")))
+                    if ek:
+                        await mark_entity_released(ek, dom, str(it.get("title") or ""), str(verified_it.get("lifecycle_status") or "RELEASED"), str(it.get("url") or ""))
+            except Exception:
+                pass
             continue
         sig = str(verified_it.get("dedup_sig") or "")
         if sig:
@@ -3257,83 +3839,128 @@ async def post_new_updates_to_channel(
     )
 
     posted = 0
-    to_post = fresh[:max_posts]
-    for it in to_post:
-        enriched = await _enrich_with_imdb(it)
-        store_overview = str(enriched.get("overview") or enriched.get("headline") or "")
-        meta_lines: list[str] = []
-        d_nm = str(enriched.get("director_name") or "").strip()
-        a_nms = [str(a).strip() for a in (enriched.get("actor_names") or []) if str(a).strip()]
-        if d_nm and "Director:" not in store_overview:
-            meta_lines.append(f"Director: {d_nm}")
-        if a_nms and "Actor(s):" not in store_overview:
-            meta_lines.append(f"Actor(s): {', '.join(a_nms[:3])}")
-        if enriched.get("production_house") and "Production House:" not in store_overview:
-            meta_lines.append(f"Production House: {enriched['production_house']}")
-        if enriched.get("production_stage") and "Stage:" not in store_overview:
-            meta_lines.append(f"Stage: {enriched['production_stage']}")
-        if enriched.get("shoot_plan") and "Shooting Plan:" not in store_overview:
-            meta_lines.append(f"Shooting Plan: {enriched['shoot_plan']}")
-        if enriched.get("expected_shoot_date") and "Expected Shoot:" not in store_overview:
-            meta_lines.append(f"Expected Shoot: {enriched['expected_shoot_date']}")
-        if enriched.get("music_subtype") and "Music:" not in store_overview:
-            meta_lines.append(f"Music: {enriched['music_subtype']}")
-        if enriched.get("event_subtype") and "Event:" not in store_overview:
-            meta_lines.append(f"Event: {enriched['event_subtype']}")
-        if enriched.get("event_status") and "Event Status:" not in store_overview:
-            meta_lines.append(f"Event Status: {enriched['event_status']}")
-        if enriched.get("event_venue") and "Venue:" not in store_overview:
-            meta_lines.append(f"Venue: {enriched['event_venue']}")
-        if enriched.get("chief_guest") and "Chief Guest:" not in store_overview:
-            meta_lines.append(f"Chief Guest: {enriched['chief_guest']}")
-        if enriched.get("source_name") and "Source:" not in store_overview:
-            meta_lines.append(f"Source: {enriched['source_name']}")
-        if enriched.get("lifecycle_status") and "Status:" not in store_overview:
-            meta_lines.append(f"Status: {enriched['lifecycle_status']}")
-        if enriched.get("production_status") and "Production Status:" not in store_overview:
-            meta_lines.append(f"Production Status: {enriched['production_status']}")
-        if enriched.get("confirmation_level") and "Confirmation:" not in store_overview:
-            meta_lines.append(f"Confirmation: {enriched['confirmation_level']}")
-        if enriched.get("source_tier") and "Source Tier:" not in store_overview:
-            meta_lines.append(f"Source Tier: {enriched['source_tier']}")
-        if enriched.get("original_date") and "Original Date:" not in store_overview:
-            meta_lines.append(f"Original Date: {enriched['original_date']}")
-        if enriched.get("source_pub_date") and "Published:" not in store_overview:
-            meta_lines.append(f"Published: {enriched['source_pub_date']}")
-        if enriched.get("corroborated_sources") and "Sources:" not in store_overview:
-            meta_lines.append(f"Sources: {enriched['corroborated_sources']}")
-        if enriched.get("verification_result") and "Verified:" not in store_overview:
-            meta_lines.append(f"Verified: {enriched['verification_result']} ({enriched.get('verified_at') or _ist_today().isoformat()})")
-        if meta_lines:
-            store_overview = "\n".join(meta_lines) + "\n" + store_overview.strip()
-        try:
-            await mark_update_posted(
-                enriched["update_key"],
-                enriched.get("category", "ott"),
-                enriched.get("title", ""),
-                enriched.get("platform", ""),
-                enriched.get("release_date", ""),
-                enriched.get("url", ""),
-                poster=str(enriched.get("poster") or enriched.get("director_photo") or ""),
-                overview=store_overview,
-                imdb_id=str(enriched.get("imdb_id") or ""),
-                lb_url=str(enriched.get("lb_url") or ""),
-                year=str(enriched.get("year") or ""),
-                rating="" if enriched.get("rating") is None else str(enriched.get("rating")),
-                languages=str(enriched.get("languages") or ""),
-                og_language=str(enriched.get("og_language") or ""),
-                country_flag=str(enriched.get("country_flag") or ""),
-            )
-            await _send_channel_item(bot, target, enriched)
-            posted += 1
-            await asyncio.sleep(1.5)
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after)
-        except (TelegramForbiddenError, TelegramBadRequest) as exc:
-            logger.warning("Channel post failed (%s): %s", channel, exc)
-            return posted, f"Channel error: {exc}"
-        except Exception as exc:
-            logger.warning("Channel post skip: %s", exc)
+    async with aiohttp.ClientSession() as verify_sess:
+        for it in fresh:
+            if posted >= max_posts:
+                break
+            # LIVE PRE-PUBLISH CROSS-CHECK: Bot independently opens original article + queries TMDB + Google News RSS
+            # for this exact title to confirm it is NOT a game, NOT cancelled, and NOT already released!
+            live_ok, live_why = await _live_verify_before_post(verify_sess, it)
+            if not live_ok:
+                logger.info("Live check BLOCKED (%s): %s", live_why, str(it.get("title") or "")[:60])
+                try:
+                    await record_verification_event(
+                        str(it.get("update_key") or ""),
+                        str(it.get("title") or ""),
+                        str(it.get("category") or ""),
+                        "held" if live_why.startswith("held_") else "rejected",
+                        live_why,
+                        source_name=str(it.get("source_name") or ""),
+                        url=str(it.get("url") or ""),
+                        release_date=str(it.get("release_date") or ""),
+                        lifecycle_status="RELEASED" if "released" in live_why or "streaming" in live_why else "",
+                    )
+                    if any(k in live_why for k in ("already_released", "already_streaming", "cancelled", "shelved", "abandoned", "winners_announced")):
+                        ek = _canonical_entity_key(str(it.get("title") or ""), item=it)
+                        dom = str(it.get("validation_domain") or _classify_domain(str(it.get("category") or ""), str(it.get("headline") or "")))
+                        if ek:
+                            st_tag = "CANCELLED" if "cancelled" in live_why else ("SHELVED" if "shelved" in live_why else ("ABANDONED" if "abandoned" in live_why else "RELEASED"))
+                            await mark_entity_released(ek, dom, str(it.get("title") or ""), st_tag, str(it.get("url") or ""))
+                except Exception:
+                    pass
+                continue
+            it["verification_result"] = f"LIVE_VERIFIED ({it.get('validation_domain') or 'theatrical'})"
+            enriched = await _enrich_with_imdb(it)
+            store_overview = str(enriched.get("overview") or enriched.get("headline") or "")
+            meta_lines: list[str] = []
+            d_nm = str(enriched.get("director_name") or "").strip()
+            a_nms = [str(a).strip() for a in (enriched.get("actor_names") or []) if str(a).strip()]
+            if d_nm and "Director:" not in store_overview:
+                meta_lines.append(f"Director: {d_nm}")
+            if a_nms and "Actor(s):" not in store_overview:
+                meta_lines.append(f"Actor(s): {', '.join(a_nms[:3])}")
+            if enriched.get("production_house") and "Production House:" not in store_overview:
+                meta_lines.append(f"Production House: {enriched['production_house']}")
+            if enriched.get("production_stage") and "Stage:" not in store_overview:
+                meta_lines.append(f"Stage: {enriched['production_stage']}")
+            if enriched.get("shoot_plan") and "Shooting Plan:" not in store_overview:
+                meta_lines.append(f"Shooting Plan: {enriched['shoot_plan']}")
+            if enriched.get("expected_shoot_date") and "Expected Shoot:" not in store_overview:
+                meta_lines.append(f"Expected Shoot: {enriched['expected_shoot_date']}")
+            if enriched.get("music_subtype") and "Music:" not in store_overview:
+                meta_lines.append(f"Music: {enriched['music_subtype']}")
+            if enriched.get("event_subtype") and "Event:" not in store_overview:
+                meta_lines.append(f"Event: {enriched['event_subtype']}")
+            if enriched.get("event_status") and "Event Status:" not in store_overview:
+                meta_lines.append(f"Event Status: {enriched['event_status']}")
+            if enriched.get("event_venue") and "Venue:" not in store_overview:
+                meta_lines.append(f"Venue: {enriched['event_venue']}")
+            if enriched.get("event_location") and "Location:" not in store_overview:
+                meta_lines.append(f"Location: {enriched['event_location']}")
+            if enriched.get("chief_guest") and "Chief Guest:" not in store_overview:
+                meta_lines.append(f"Chief Guest: {enriched['chief_guest']}")
+            if enriched.get("source_name") and "Source:" not in store_overview:
+                meta_lines.append(f"Source: {enriched['source_name']}")
+            if enriched.get("lifecycle_status") and "Status:" not in store_overview:
+                meta_lines.append(f"Status: {enriched['lifecycle_status']}")
+            if enriched.get("production_status") and "Production Status:" not in store_overview:
+                meta_lines.append(f"Production Status: {enriched['production_status']}")
+            if enriched.get("confirmation_level") and "Confirmation:" not in store_overview:
+                meta_lines.append(f"Confirmation: {enriched['confirmation_level']}")
+            if enriched.get("source_tier") and "Source Tier:" not in store_overview:
+                meta_lines.append(f"Source Tier: {enriched['source_tier']}")
+            if enriched.get("original_date") and "Original Date:" not in store_overview:
+                meta_lines.append(f"Original Date: {enriched['original_date']}")
+            if enriched.get("source_pub_date") and "Published:" not in store_overview:
+                meta_lines.append(f"Published: {enriched['source_pub_date']}")
+            if enriched.get("corroborated_sources") and "Sources:" not in store_overview:
+                meta_lines.append(f"Sources: {enriched['corroborated_sources']}")
+            if enriched.get("verification_result") and "Verified:" not in store_overview:
+                meta_lines.append(f"Verified: {enriched['verification_result']} ({enriched.get('verified_at') or _ist_today().isoformat()})")
+            if meta_lines:
+                store_overview = "\n".join(meta_lines) + "\n" + store_overview.strip()
+            try:
+                await mark_update_posted(
+                    enriched["update_key"],
+                    enriched.get("category", "ott"),
+                    enriched.get("title", ""),
+                    enriched.get("platform", ""),
+                    enriched.get("release_date", ""),
+                    enriched.get("url", ""),
+                    poster=str(enriched.get("poster") or enriched.get("director_photo") or ""),
+                    overview=store_overview,
+                    imdb_id=str(enriched.get("imdb_id") or ""),
+                    lb_url=str(enriched.get("lb_url") or ""),
+                    year=str(enriched.get("year") or ""),
+                    rating="" if enriched.get("rating") is None else str(enriched.get("rating")),
+                    languages=str(enriched.get("languages") or ""),
+                    og_language=str(enriched.get("og_language") or ""),
+                    country_flag=str(enriched.get("country_flag") or ""),
+                )
+                await _send_channel_item(bot, target, enriched)
+                try:
+                    await record_verification_event(
+                        str(enriched.get("update_key") or ""),
+                        str(enriched.get("title") or ""),
+                        str(enriched.get("category") or ""),
+                        "posted",
+                        str(enriched.get("verification_result") or "verified"),
+                        source_name=str(enriched.get("source_name") or ""),
+                        url=str(enriched.get("url") or ""),
+                        release_date=str(enriched.get("release_date") or ""),
+                        lifecycle_status=str(enriched.get("lifecycle_status") or ""),
+                    )
+                except Exception:
+                    pass
+                posted += 1
+                await asyncio.sleep(1.5)
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after)
+            except (TelegramForbiddenError, TelegramBadRequest) as exc:
+                logger.warning("Channel post failed (%s): %s", channel, exc)
+                return posted, f"Channel error: {exc}"
+            except Exception as exc:
+                logger.warning("Channel post skip: %s", exc)
 
     # On first-ever run, silently mark the rest of the initial backlog as seen to avoid spam bursts!
     if was_empty and len(fresh) > max_posts:
