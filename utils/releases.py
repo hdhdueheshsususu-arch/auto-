@@ -46,25 +46,48 @@ _HEADERS = {
 RSS_FEEDS: list[tuple[str, str]] = [
     (
         "ott",
-        "https://news.google.com/rss/search?q=OTT+release+confirmed+OR+release+date+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=OTT+release+confirmed+OR+release+date+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "ott",
-        "https://news.google.com/rss/search?q=streaming+release+date+movie+Netflix+OR+Max+OR+Apple+TV+OR+Hulu+OR+Prime+Video&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=streaming+release+date+movie+Netflix+OR+Max+OR+Apple+TV+OR+Hulu+OR+Prime+Video+OR+Disney&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "upcoming",
-        "https://news.google.com/rss/search?q=movie+release+date+announced+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+OR+Korean&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=movie+release+date+announced+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+OR+Korean+OR+Anime&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "teaser",
+        "https://news.google.com/rss/search?q=official+teaser+released+movie+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "trailer",
-        "https://news.google.com/rss/search?q=official+trailer+OR+teaser+released+movie+2026+OR+2027&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=official+trailer+released+movie+worldwide+OR+Hollywood+OR+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu&hl=en-US&gl=US&ceid=US:en",
+    ),
+    (
+        "song",
+        "https://news.google.com/rss/search?q=new+movie+song+OR+soundtrack+OR+music+album+OR+OST+released+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "rumour",
+        "https://news.google.com/rss/search?q=movie+rumour+OR+rumor+OR+buzz+OR+reportedly+OR+in+talks+OR+speculated+OTT+release&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "news",
-        "https://news.google.com/rss/search?q=new+movie+announced+OR+first+look+OR+box+office+Malayalam+OR+Tamil+OR+Hindi+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=new+movie+announced+OR+first+look+OR+box+office+Malayalam+OR+Tamil+OR+Hindi+OR+Hollywood+OR+Korean&hl=en-US&gl=US&ceid=US:en",
     ),
 ]
+
+_RUMOUR_PATTERNS = re.compile(
+    r"\b(rumou?r|rumou?rs|buzz|speculat\w*|reportedly|allegedly|unconfirmed|leak(?:ed|s)?|sources say|grapevine|likely to|expected to|may release|might release|tentative|eyeing|in talks|whispers?|said to|could star|could release|reported)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_rumour_text(text: str, category: str = "") -> bool:
+    if category == "rumour":
+        return True
+    return bool(_RUMOUR_PATTERNS.search(text or ""))
 
 _OTT_PLATFORMS = [
     ("JioHotstar", ("jiohotstar", "jio hotstar", "disney+ hotstar", "hotstar", "jiocinema", "jio cinema")),
@@ -187,16 +210,25 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
             if key in seen_local:
                 continue
             seen_local.add(key)
+            is_rumour = _is_rumour_text(headline, category)
             resolved_cat = (
-                "ott"
+                "rumour"
+                if category == "rumour"
+                else "ott"
                 if (category == "ott" or platform)
-                else category if category in ("trailer", "news", "upcoming") else "upcoming"
+                else category if category in ("teaser", "trailer", "song", "news", "upcoming") else "upcoming"
             )
             default_plat = (
                 "OTT"
                 if resolved_cat == "ott"
-                else "Trailer / Teaser"
+                else "Official Teaser"
+                if resolved_cat == "teaser"
+                else "Official Trailer"
                 if resolved_cat == "trailer"
+                else "Song / Album / OST"
+                if resolved_cat == "song"
+                else "Industry Buzz"
+                if resolved_cat == "rumour"
                 else "Cinema News"
                 if resolved_cat == "news"
                 else "Theatres / TBA"
@@ -204,6 +236,7 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
             items.append({
                 "update_key": key,
                 "category": resolved_cat,
+                "is_rumour": is_rumour,
                 "headline": headline,
                 "title": movie_query or headline[:72],
                 "movie_query": movie_query,
@@ -360,13 +393,21 @@ async def _enrich_with_imdb(item: dict) -> dict:
 
 def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup]:
     cat = str(item.get("category") or "ott")
+    is_rumour = bool(item.get("is_rumour")) or _is_rumour_text(
+        f"{item.get('headline') or ''} {item.get('overview') or ''}",
+        cat,
+    )
     header_map = {
         "ott": f"<b>🍿 {fmt('OTT RELEASES')}</b>",
         "upcoming": f"<b>📅 {fmt('UPCOMING RELEASE')}</b>",
-        "trailer": f"<b>🎞 {fmt('TRAILER / TEASER')}</b>",
+        "teaser": f"<b>⚡ {fmt('OFFICIAL TEASER')}</b>",
+        "trailer": f"<b>🎞 {fmt('OFFICIAL TRAILER')}</b>",
+        "song": f"<b>🎵 {fmt('SONG / ALBUM / OST')}</b>",
+        "rumour": f"<b>⚠️ {fmt('RUMOUR / BUZZ')}</b>",
         "news": f"<b>🔥 {fmt('MOVIE UPDATE')}</b>",
     }
     header = header_map.get(cat, f"<b>🎬 {fmt('MOVIE UPDATE')}</b>")
+    status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>" if is_rumour else f"<b>✅ {fmt('CONFIRMED')}</b>"
     title = escape(str(item.get("title") or "Movie Update"))
     year = escape(str(item.get("year") or ""))
     title_line = f"<b>{title}</b> ({year})" if year else f"<b>{title}</b>"
@@ -384,8 +425,9 @@ def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup
         f"{header}\n"
         f"{DIVIDER}\n"
         f"{title_line}\n\n"
-        f"<b>◈</b>  {fmt('Platform')}: <b>{platform}</b>\n"
-        f"<b>◈</b>  {fmt('Release Date')}: <b>{rel_date}</b>\n"
+        f"<b>◈</b>  {fmt('Status')}: {status_badge}\n"
+        f"<b>◈</b>  {fmt('Type / Platform')}: <b>{platform}</b>\n"
+        f"<b>◈</b>  {fmt('Date')}: <b>{rel_date}</b>\n"
         f"<b>◈</b>  {fmt('IMDb')}: {imdb_line}\n"
         f"<b>◈</b>  {fmt('Letterboxd')}: <b>{fmt('Ready Below')}</b>"
         f"{note_block}\n\n"
@@ -474,6 +516,8 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
         )
         return True
 
+    is_rumour = _is_rumour_text(f"{title} {overview}", str(item.get("category") or ""))
+    status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>" if is_rumour else f"<b>✅ {fmt('CONFIRMED')}</b>"
     # mode == "src" (or any other release detail tap)
     title_line = f"<b>{escape(title)}</b> ({escape(year)})" if year else f"<b>{escape(title)}</b>"
     note_block = f"\n<blockquote>{escape(overview[:600])}</blockquote>" if overview else ""
@@ -482,8 +526,9 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
         f"<b>📰 {fmt('RELEASE UPDATE DETAILS')}</b>\n"
         f"{DIVIDER}\n"
         f"{title_line}\n\n"
-        f"<b>◈</b>  {fmt('Platform')}: <b>{escape(platform)}</b>\n"
-        f"<b>◈</b>  {fmt('Release Date')}: <b>{escape(rel_date)}</b>\n"
+        f"<b>◈</b>  {fmt('Status')}: {status_badge}\n"
+        f"<b>◈</b>  {fmt('Type / Platform')}: <b>{escape(platform)}</b>\n"
+        f"<b>◈</b>  {fmt('Date')}: <b>{escape(rel_date)}</b>\n"
         f"<b>◈</b>  {fmt('IMDb')}: {rating_line}"
         f"{note_block}"
     )[:1020]
@@ -524,9 +569,19 @@ def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup
             t = escape(str(it.get("title") or "Movie")[:44])
             plat = escape(str(it.get("platform") or "OTT"))
             dt = escape(str(it.get("release_date") or "TBA"))
-            badge_map = {"ott": "🍿", "trailer": "🎞", "news": "🔥", "upcoming": "📅"}
-            badge = badge_map.get(str(it.get("category") or "upcoming"), "🎬")
-            lines.append(f"{idx}. {badge} <b>{t}</b>\n    <i>{plat}</i> · <code>{dt}</code>")
+            badge_map = {
+                "ott": "🍿",
+                "teaser": "⚡",
+                "trailer": "🎞",
+                "song": "🎵",
+                "rumour": "⚠️",
+                "news": "🔥",
+                "upcoming": "📅",
+            }
+            cat_str = str(it.get("category") or "upcoming")
+            badge = badge_map.get(cat_str, "🎬")
+            st_tag = "⚠️ RUMOUR" if (it.get("is_rumour") or _is_rumour_text(str(it.get("headline") or ""), cat_str)) else "✅ CONFIRMED"
+            lines.append(f"{idx}. {badge} <b>{t}</b>\n    <i>{plat}</i> · <code>{dt}</code> · {st_tag}")
         body = "\n\n".join(lines)
         text = (
             f"<b>🍿 {fmt('OTT & NEW RELEASES')} · {fmt(month_lbl.upper())}</b>\n"
@@ -584,7 +639,7 @@ async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> None:
 async def post_new_updates_to_channel(
     bot: Bot,
     force: bool = False,
-    max_posts: int = 4,
+    max_posts: int = 6,
 ) -> tuple[int, str]:
     channel = await get_active_updates_channel()
     if not channel:
@@ -595,14 +650,14 @@ async def post_new_updates_to_channel(
             return 0, "Auto-post is OFF"
         now = int(time.time())
         last_at = int((await get_bot_setting("last_autopost_at", "0")) or "0")
-        interval_sec = max(10, AUTO_POST_INTERVAL_MINUTES) * 60
+        interval_sec = max(1, AUTO_POST_INTERVAL_MINUTES) * 60
         if now - last_at < interval_sec:
             return 0, "Interval not reached"
 
     await set_bot_setting("last_autopost_at", str(int(time.time())))
     target = _normalize_chat_target(channel)
     was_empty = (await count_all_posted_updates()) == 0
-    items = await fetch_live_release_updates(limit=36)
+    items = await fetch_live_release_updates(limit=60)
     if not items:
         return 0, "No live release items fetched"
 
@@ -635,7 +690,7 @@ async def post_new_updates_to_channel(
             )
             await _send_channel_item(bot, target, enriched)
             posted += 1
-            await asyncio.sleep(3)
+            await asyncio.sleep(1.5)
         except TelegramRetryAfter as exc:
             await asyncio.sleep(exc.retry_after)
         except (TelegramForbiddenError, TelegramBadRequest) as exc:
