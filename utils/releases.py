@@ -80,35 +80,35 @@ RSS_FEEDS: list[tuple[str, str]] = [
     ),
     (
         "upcoming",
-        "https://news.google.com/rss/search?q=upcoming+movie+2027+OR+2028+OR+2029+announced+OR+release+date+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+2027+OR+2028+OR+2029+OR+2030+announced+OR+release+date+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "postponed",
-        "https://news.google.com/rss/search?q=movie+release+postponed+OR+delayed+OR+rescheduled+OR+pushed+back+OR+new+release+date+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=movie+release+postponed+OR+delayed+OR+rescheduled+OR+pushed+back+2027+OR+2028+OR+2029+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "pending",
-        "https://news.google.com/rss/search?q=movie+release+pending+OR+yet+to+release+OR+unreleased+OR+no+release+date+OR+censor+pending+2026+OR+2027+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=movie+release+pending+OR+yet+to+release+OR+unreleased+OR+no+release+date+OR+censor+pending+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "production",
-        "https://news.google.com/rss/search?q=upcoming+movie+shooting+to+start+OR+next+schedule+OR+shooting+delayed+OR+pre-production+OR+yet+to+go+on+floors+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+in+production+OR+filming+now+OR+shooting+to+start+OR+next+schedule+OR+pre-production+OR+goes+on+floors+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "teaser",
-        "https://news.google.com/rss/search?q=upcoming+movie+teaser+date+OR+teaser+release+soon+OR+teaser+postponed+OR+teaser+update+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+teaser+date+OR+teaser+launch+OR+first+look+launch+OR+teaser+postponed+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "trailer",
-        "https://news.google.com/rss/search?q=upcoming+movie+trailer+date+OR+trailer+release+soon+OR+trailer+postponed+OR+trailer+announcement+Hollywood+OR+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+trailer+date+OR+trailer+launch+OR+trailer+postponed+2027+OR+2028+Hollywood+OR+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "song",
-        "https://news.google.com/rss/search?q=upcoming+song+OR+first+single+release+date+OR+music+album+announced+OR+song+postponed+OR+music+rights+OR+music+director+movie&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+song+OR+first+single+release+date+OR+music+album+announced+OR+soundtrack+2027+OR+2028+movie&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "rumour",
-        "https://news.google.com/rss/search?q=upcoming+movie+rumour+OR+rumor+OR+in+talks+OR+reportedly+OR+planning+to+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+rumour+OR+rumor+OR+in+talks+OR+reportedly+OR+planning+to+2027+OR+2028+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "director",
@@ -124,31 +124,31 @@ RSS_FEEDS: list[tuple[str, str]] = [
     ),
     (
         "events",
-        "https://news.google.com/rss/search?q=upcoming+audio+launch+OR+music+launch+date+OR+movie+launch+date+OR+pre-release+event+date+OR+audio+launch+postponed+movie&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+audio+launch+OR+music+launch+date+OR+movie+launch+date+OR+pre-release+event+OR+special+screening+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "celebrations",
-        "https://news.google.com/rss/search?q=upcoming+50+days+celebration+OR+100+days+celebration+OR+silver+jubilee+event+OR+success+celebration+announced+movie&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+50+days+celebration+OR+100+days+celebration+OR+silver+jubilee+OR+movie+anniversary+OR+success+celebration+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "awards",
-        "https://news.google.com/rss/search?q=upcoming+National+Film+Awards+OR+Filmfare+OR+SIIMA+OR+IIFA+OR+Oscars+OR+Golden+Globes+OR+BAFTA+date+announced+OR+postponed&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+National+Film+Awards+OR+Filmfare+OR+SIIMA+OR+IIFA+OR+Oscars+OR+Golden+Globes+OR+BAFTA+date+announced+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "festivals",
-        "https://news.google.com/rss/search?q=upcoming+Cannes+OR+IFFI+OR+IFFK+OR+Venice+Film+Festival+OR+TIFF+OR+Sundance+OR+Berlinale+dates+announced+2027+OR+2028&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=upcoming+Cannes+OR+IFFI+OR+IFFK+OR+Venice+Film+Festival+OR+TIFF+OR+Sundance+OR+Berlinale+dates+announced+2027+OR+2028+OR+2029&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "promotions",
-        "https://news.google.com/rss/search?q=upcoming+movie+promotions+OR+promotional+tour+date+OR+fan+meet+announced+OR+press+meet+scheduled+movie&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+promotions+OR+promotional+tour+date+OR+fan+meet+OR+cast+crew+meetup+OR+press+meet+scheduled+2027+OR+2028&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "breaking",
-        "https://news.google.com/rss/search?q=breaking+news+upcoming+movie+OR+cinema+official+announcement+2027+OR+2028+OR+2029+worldwide+OR+Bollywood+OR+Mollywood+OR+Kollywood+OR+Tollywood+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=breaking+news+upcoming+movie+OR+cinema+official+announcement+2027+OR+2028+OR+2029+OR+2030+worldwide+OR+Bollywood+OR+Mollywood+OR+Kollywood+OR+Tollywood+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "actors",
-        "https://news.google.com/rss/search?q=actor+next+movie+OR+next+film+OR+upcoming+movies+OR+signs+next+film+Vijay+OR+Mohanlal+OR+Mammootty+OR+SRK+OR+Prabhas+OR+Ajith+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=actor+next+movie+OR+next+film+OR+upcoming+movies+OR+signs+next+film+2027+OR+2028+Vijay+OR+Mohanlal+OR+Mammootty+OR+SRK+OR+Prabhas+OR+Ajith+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
 ]
 
@@ -229,10 +229,36 @@ _VERIFIED_POSTPONED_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Cancelled / shelved / scrapped items MUST be blocked completely (unless explicitly negated).
+# Mandatory distinct terminal lifecycle statuses (NEVER used interchangeably or treated as UPCOMING/PENDING!)
+_CANCELLED_ONLY_RE = re.compile(
+    r"\b("
+    r"cancell?ed|called\s+off|"
+    r"(?:production|release|launch|event|show|movie|film|series|ott\s+deal)\s+cancell?ed"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SHELVED_ONLY_RE = re.compile(
+    r"\b("
+    r"shelved|put\s+on\s+hold\s+indefinitely|indefinitely\s+shelved|"
+    r"indefinitely\s+halted|permanently\s+halted|on\s+indefinite\s+hold"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ABANDONED_ONLY_RE = re.compile(
+    r"\b("
+    r"abandoned|scrapped|officially\s+dropped|development\s+dropped|"
+    r"project\s+dropped|movie\s+dropped|film\s+dropped|event\s+dropped|show\s+dropped|"
+    r"dropped\s+from\s+production|walked\s+away\s+from\s+project"
+    r")\b",
+    re.IGNORECASE,
+)
+
 _CANCELLED_RE = re.compile(
     r"\b("
-    r"cancell?ed|shelved|scrapped|called\s+off|permanently\s+halted|indefinitely\s+halted|"
+    r"cancell?ed|shelved|abandoned|scrapped|called\s+off|permanently\s+halted|indefinitely\s+halted|"
+    r"on\s+indefinite\s+hold|officially\s+dropped|development\s+dropped|"
     r"project\s+dropped|movie\s+dropped|film\s+dropped|event\s+dropped|show\s+dropped|"
     r"production\s+cancelled|release\s+cancelled|launch\s+cancelled|ott\s+deal\s+cancelled"
     r")\b",
@@ -240,9 +266,50 @@ _CANCELLED_RE = re.compile(
 )
 
 _CANCELLED_NEGATION_RE = re.compile(
-    r"\b(not\s+cancell?ed|isn'?t\s+cancell?ed|never\s+cancell?ed|not\s+shelved|isn'?t\s+shelved|not\s+scrapped|not\s+dropped|dismiss(?:es|ed)\s+(?:cancellation|shelving)|denies?\s+(?:cancellation|shelving|rumou?rs?\s+of\s+being\s+shelved))\b",
+    r"\b(not\s+(?:cancell?ed|shelved|abandoned|scrapped|dropped)|isn'?t\s+(?:cancell?ed|shelved|abandoned)|never\s+(?:cancell?ed|shelved|abandoned)|dismiss(?:es|ed)\s+(?:cancellation|shelving|abandonment)|denies?\s+(?:cancellation|shelving|abandonment|rumou?rs?\s+of\s+being\s+shelved))\b",
     re.IGNORECASE,
 )
+
+# Active production status (SEPARATE field from release status!)
+_ACTIVE_PRODUCTION_RE = re.compile(
+    r"\b("
+    r"in\s+production|currently\s+(?:filming|shooting)|now\s+filming|shooting\s+(?:underway|in\s+progress|ongoing)|"
+    r"filming\s+(?:underway|in\s+progress|begins?|started)|goes\s+on\s+floors|on\s+floors|"
+    r"principal\s+photography|under\s+production|in\s+post[-\s]?production|in\s+pre[-\s]?production|"
+    r"dubbing\s+(?:underway|in\s+progress)|vfx\s+(?:underway|work\s+in\s+progress)|editing\s+(?:underway|in\s+progress)|"
+    r"first\s+schedule\s+(?:underway|begins?|started)|second\s+schedule\s+(?:underway|begins?|started)|third\s+schedule\s+(?:underway|begins?|started)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_terminal_status(text: str) -> str:
+    """Return distinct terminal status: 'CANCELLED', 'SHELVED', 'ABANDONED', or ''."""
+    t = text or ""
+    if _CANCELLED_NEGATION_RE.search(t):
+        return ""
+    if _ABANDONED_ONLY_RE.search(t):
+        return "ABANDONED"
+    if _SHELVED_ONLY_RE.search(t):
+        return "SHELVED"
+    if _CANCELLED_ONLY_RE.search(t):
+        return "CANCELLED"
+    return ""
+
+
+def _detect_production_status(text: str, category: str = "") -> str:
+    """Separate production status field (NEVER confused with release status!).
+    Returns 'IN PRODUCTION', 'PENDING', or ''."""
+    t = text or ""
+    if _detect_terminal_status(t):
+        return ""
+    if _ACTIVE_PRODUCTION_RE.search(t):
+        return "IN PRODUCTION"
+    if (category or "").strip().lower() == "production":
+        if re.search(r"\b(yet\s+to\s+(?:start|begin|go\s+on\s+floors)|schedule\s+(?:tba|pending|not\s+confirmed)|to\s+start\s+shooting|announced)\b", t, re.I):
+            return "PENDING"
+        return "IN PRODUCTION"
+    return ""
 
 _PENDING_RE = re.compile(
     r"\b(pending\s+release|release\s+(?:is\s+)?pending|still\s+pending|yet\s+to\s+release|yet\s+to\s+hit\s+theatr(?:e|es)|no\s+release\s+date|release\s+date\s+(?:tba|not\s+announced|awaited|pending|still\s+awaited)|long[-\s]?delayed|unreleased|stuck\s+in\s+(?:post[-\s]?production|censor|limbo)|overdue\s+release|awaiting\s+(?:theatrical\s+)?release|censor\s+pending)\b",
@@ -735,9 +802,9 @@ _SOFT_PAST_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Keep old 2026 announced-but-unreleased projects + 2027/2028/2029 future projects!
+# Keep older announced-but-unreleased projects + ALL 2027, 2028, 2029, 2030, and beyond future projects!
 _FUTURE_OVERRIDE_RE = re.compile(
-    r"\b(upcoming|postponed?|delay(?:ed|s)?|pending|reschedul(?:ed|e)|pushed\s+back|new\s+release\s+date|await(?:ed|ing)|yet\s+to|unreleased|no\s+release\s+date|release\s+date\s+(?:tba|awaited|pending)|coming\s+soon|to\s+start|scheduled\s+for|2027|2028|2029|plans?\s+to|planning\s+to|in\s+talks|announced\s+for|next\s+(?:movie|film|project|schedule)|ott\s+rights|digital\s+rights)\b",
+    r"\b(upcoming|postponed?|delay(?:ed|s)?|pending|reschedul(?:ed|e)|pushed\s+back|new\s+release\s+date|await(?:ed|ing)|yet\s+to|unreleased|no\s+release\s+date|release\s+date\s+(?:tba|awaited|pending)|coming\s+soon|to\s+start|scheduled\s+for|in\s+production|20(?:2[7-9]|3\d)|plans?\s+to|planning\s+to|in\s+talks|announced\s+for|next\s+(?:movie|film|project|schedule)|ott\s+rights|digital\s+rights)\b",
     re.IGNORECASE,
 )
 
@@ -1377,19 +1444,20 @@ def _canonical_entity_key(title: str, item: dict | None = None) -> str:
     s = re.sub(r"\b20\d{2}\b", " ", s)
     s = _DEDUP_NOISE_RE.sub(" ", s)
     s = _norm_cmp(s)
-    tokens = [t for t in s.split() if len(t) >= 2]
+    tokens = [t for t in s.split() if len(t) >= 2 or t.isdigit()]
     return " ".join(tokens[:5])
 
 
-def _dedup_bucket(category: str = "", global_state: str = "", domain: str = "") -> str:
-    """Bucket updates so duplicate announcements collide, while genuinely new developments
-    (e.g. OTT update after theatrical post, or verified postponement after upcoming) remain ALLOWED."""
+def _dedup_bucket(category: str = "", global_state: str = "", domain: str = "", has_date: bool = False) -> str:
+    """Bucket updates so duplicate announcements collide across outlets/categories, while genuinely
+    new developments (e.g. OTT after theatrical, verified postponement, or a new confirmed release-date
+    announcement after an earlier undated project announcement) remain ALLOWED."""
     c = (category or "").strip().lower()
     st = (global_state or "").strip().lower()
     if st == "postponed":
         return "postponed"
     if c == "ott" or domain == "ott":
-        return "ott"
+        return "ott_dated" if has_date else "ott_pending"
     if c == "teaser":
         return "teaser"
     if c == "trailer":
@@ -1397,12 +1465,12 @@ def _dedup_bucket(category: str = "", global_state: str = "", domain: str = "") 
     if c == "song":
         return "music"
     if c in _EVENT_CATEGORIES:
-        return "events"
+        return "events_dated" if has_date else "events_pending"
     if c == "production":
         return "shooting"
     if c in ("director", "actors"):
         return "projects"
-    return "theatrical"
+    return "theatrical_dated" if has_date else "theatrical_pending"
 
 
 def _canonical_dedup_sig(item: dict) -> str:
@@ -1417,7 +1485,9 @@ def _canonical_dedup_sig(item: dict) -> str:
     entity = _canonical_entity_key(str(item.get("title") or headline), item=item)
     if not entity:
         entity = _norm_cmp(headline)[:32]
-    return f"{entity}::{_dedup_bucket(cat, g_state, domain)}"
+    rel_str = str(item.get("release_date") or "")
+    has_dt = _has_confirmed_date(rel_str)
+    return f"{entity}::{_dedup_bucket(cat, g_state, domain, has_date=has_dt)}"
 
 
 def _corroborate_sources(items: list[dict]) -> None:
@@ -1455,16 +1525,20 @@ def verify_update_before_publish(
     if _JUNK_CONTENT_RE.search(headline):
         return False, "junk_non_update_content", v
 
-    # 2. Valid source URL (must be http/https) and reliable source tier
+    # 2. Valid source URL (must be http/https) and verified source tier
     parsed_url = urlparse(url)
     if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
         return False, "invalid_source_url", v
     src_tier = _extract_source_tier(src_name, url)
+    if src_tier == "unverified":
+        return False, "unverified_source", v
     v["source_tier"] = src_tier
 
-    # 3. Block cancelled / shelved / scrapped items globally
-    if _is_cancelled_text(f"{headline} {v.get('overview') or ''}"):
-        return False, "cancelled_or_shelved", v
+    # 3. Block distinct terminal statuses: CANCELLED, SHELVED, ABANDONED (never treated as UPCOMING/PENDING!)
+    terminal = _detect_terminal_status(f"{headline} {v.get('overview') or ''}")
+    if terminal:
+        v["lifecycle_status"] = terminal
+        return False, terminal.lower(), v
 
     # 4. Reject forbidden generic unverifiable placeholder strings
     if rel_date.lower() in _FORBIDDEN_GENERIC_VALUES or platform.lower() in _FORBIDDEN_GENERIC_VALUES:
@@ -1479,7 +1553,8 @@ def verify_update_before_publish(
     if domain == "ott":
         ott_blocked, ott_reason = _verify_ott_independent(headline, rel_date)
         if ott_blocked:
-            return False, ott_reason, v
+            v["lifecycle_status"] = "RELEASED"
+            return False, f"released:{ott_reason}", v
         ott_cand = _extract_ott_future_date(headline)
         if ott_cand:
             rel_date = ott_cand
@@ -1489,7 +1564,8 @@ def verify_update_before_publish(
             v["release_date"] = rel_date
     else:
         if _is_already_released(headline, rel_date, category=raw_cat, is_ott=False):
-            return False, f"already_released_or_completed_{domain}", v
+            v["lifecycle_status"] = "RELEASED"
+            return False, f"released:{domain}", v
 
     # 7. Strict postponement verification (never publish postponement rumours or past new dates as POSTPONED)
     conf_tier, _ = _detect_confirmation_tier(headline, raw_cat)
@@ -1563,11 +1639,28 @@ def verify_update_before_publish(
                     rec_state = "postponed"
             rec_dom = _classify_domain(rec_cat, rec_title, is_ott=rec_is_ott)
             rec_entity = _canonical_entity_key(rec_title)
-            rec_sig = f"{rec_entity}::{_dedup_bucket(rec_cat, rec_state, rec_dom)}" if rec_entity else ""
+            rec_has_dt = _has_confirmed_date(rec_date)
+            rec_sig = f"{rec_entity}::{_dedup_bucket(rec_cat, rec_state, rec_dom, has_date=rec_has_dt)}" if rec_entity else ""
             if rec_sig and rec_sig == dedup_sig:
                 return False, "duplicate_recent_posted", v
 
-    # Attach verification audit metadata
+    # Mandatory 8-status mapping: separate release lifecycle_status vs production_status!
+    v["lifecycle_status"] = (
+        "POSTPONED"
+        if v["global_state"] == "postponed"
+        else ("UPCOMING" if v["global_state"] == "upcoming" else "PENDING / TBA")
+    )
+    prod_st = _detect_production_status(f"{headline} {v.get('overview') or ''}", raw_cat)
+    if prod_st:
+        v["production_status"] = prod_st
+    v["confirmation_level"] = (
+        "RUMOURED"
+        if conf_tier == "rumour"
+        else ("REPORTED" if conf_tier == "report" else ("DISCUSSION" if conf_tier == "discussion" else ("PLAN" if conf_tier == "plan" else "OFFICIALLY CONFIRMED")))
+    )
+    # Priority year tag (2027, 2028, 2029, 2030, and beyond)
+    yr_hint = _extract_year_hint(f"{v.get('release_date') or ''} {headline}")
+    v["target_year"] = yr_hint or 0
     v["verified_at"] = _ist_today().isoformat()
     v["verification_result"] = f"PASSED ({domain})"
     v.setdefault("corroborated_sources", 1)
@@ -2268,13 +2361,13 @@ async def _fetch_tmdb_providers(session: aiohttp.ClientSession, tmdb_id: int) ->
 
 
 async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
-    """STRICT FUTURE ONLY: Fetch strictly upcoming movies from tomorrow through 2029-12-31.
+    """STRICT FUTURE ONLY: Fetch strictly upcoming movies from tomorrow through 2032-12-31 (2027–2030+ included).
     ZERO already-released movies allowed!"""
     if not TMDB_API_KEY:
         return []
     today = _ist_today()
     tomorrow_iso = (today + datetime.timedelta(days=1)).isoformat()
-    end_2029_iso = "2029-12-31"
+    end_future_iso = "2032-12-31"
     near_window = (today + datetime.timedelta(days=180)).isoformat()
     endpoints = [
         (
@@ -2287,7 +2380,7 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
             "upcoming",
             f"https://api.themoviedb.org/3/discover/movie?api_key={TMDB_API_KEY}"
             f"&sort_by=popularity.desc&primary_release_date.gte={near_window}"
-            f"&primary_release_date.lte={end_2029_iso}",
+            f"&primary_release_date.lte={end_future_iso}",
         ),
     ]
     out: list[dict] = []
@@ -2673,41 +2766,56 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
         lines.append(f"<b>◈</b>  {fmt('Production House')}: <b>{escape(prod_house)}</b>")
 
     is_event_card = cat in ("events", "celebrations", "awards", "festivals", "promotions")
+    is_media_subcard = cat in ("song", "teaser", "trailer", "production")
     if is_event_card:
         if event_sub:
             lines.append(f"<b>◈</b>  {fmt('Event')}: <b>{escape(event_sub)}</b>")
-        if _has_confirmed_date(rel_date_raw):
-            lines.append(f"<b>◈</b>  {fmt('Event Date')}: <b>{escape(rel_date_raw)}</b>")
+        ev_date_val = rel_date_raw if _has_confirmed_date(rel_date_raw) else "TBA"
+        lines.append(f"<b>◈</b>  {fmt('Event Date')}: <b>{escape(ev_date_val)}</b>")
         if event_venue:
             lines.append(f"<b>◈</b>  {fmt('Venue')}: <b>{escape(event_venue)}</b>")
         if chief_guest:
             lines.append(f"<b>◈</b>  {fmt('Chief Guest')}: <b>{escape(chief_guest)}</b>")
         if event_status:
             lines.append(f"<b>◈</b>  {fmt('Event Update')}: <b>{escape(event_status)}</b>")
-    else:
-        # Separate Theatre Release vs Expected Release vs OTT cleanly (never blend or emit generic unverifiable labels!)
-        rel_lbl = fmt("Expected Release") if is_unconfirmed_project else fmt("Theatre Release")
-        if is_ott:
-            theatre_val = "Separate from OTT Update"
+    elif is_media_subcard:
+        if _has_confirmed_date(rel_date_raw):
+            date_lbl = fmt("Scheduled Date") if cat == "production" else fmt("Release Date")
+            lines.append(f"<b>◈</b>  {date_lbl}: <b>{escape(rel_date_raw)}</b>")
         else:
+            date_lbl = fmt("Scheduled Date") if cat == "production" else fmt("Release Date")
+            lines.append(f"<b>◈</b>  {date_lbl}: <b>TBA</b>")
+    else:
+        # Separate Theatre Release vs Expected Release vs OTT cleanly (never blend or emit filler labels!)
+        rel_lbl = fmt("Expected Release") if is_unconfirmed_project else fmt("Theatre Release")
+        if not is_ott:
             theatre_val = rel_date_raw
             if is_postponed and not _has_confirmed_date(rel_date_raw):
                 theatre_val = "Postponed (New Date TBA)"
-            elif is_pending:
-                theatre_val = "Pending / Unconfirmed"
-        lines.append(f"<b>◈</b>  {rel_lbl}: <b>{escape(theatre_val)}</b>")
+            elif is_pending or not _has_confirmed_date(rel_date_raw):
+                theatre_val = "Unconfirmed / TBA"
+            lines.append(f"<b>◈</b>  {rel_lbl}: <b>{escape(theatre_val)}</b>")
+            if is_postponed and str(item.get("original_date") or "").strip():
+                lines.append(f"<b>◈</b>  {fmt('Original Date')}: <b>{escape(str(item['original_date']).strip())}</b>")
 
         if is_ott:
-            ott_plat_clean = _detect_platforms(platform_raw) or (platform_raw if platform_raw.lower() not in ("", "official ott", "ott") else "OTT Platform")
-            ott_state_txt = ott_key.replace("ott_", "").replace("_", " ").title() if ott_key else "Confirmed"
+            ott_plat_clean = _detect_platforms(platform_raw) or (platform_raw if platform_raw.lower() not in ("", "official ott", "ott") else "Unconfirmed")
+            ott_state_txt = ott_key.replace("ott_", "").replace("_", " ").title() if ott_key else ("Postponed" if is_postponed else ("Confirmed" if _has_confirmed_date(rel_date_raw) else "Pending"))
             ott_line = f"{ott_plat_clean} ({ott_state_txt})"
             if _has_confirmed_date(rel_date_raw):
                 ott_line += f" · {rel_date_raw}"
+            else:
+                ott_line += " · Date TBA"
             lines.append(f"<b>◈</b>  {fmt('OTT')}: <b>{escape(ott_line)}</b>")
-        else:
-            lines.append(f"<b>◈</b>  {fmt('OTT')}: <i>{fmt('Not Announced')}</i>")
+            if is_postponed and str(item.get("original_date") or "").strip():
+                lines.append(f"<b>◈</b>  {fmt('Original OTT Date')}: <b>{escape(str(item['original_date']).strip())}</b>")
+        elif not is_project_card:
+            lines.append(f"<b>◈</b>  {fmt('OTT')}: <i>{fmt('Unconfirmed / TBA')}</i>")
 
-    if prod_stage:
+    prod_status_val = str(item.get("production_status") or "").strip() or _meta_val(r"Production Status:\s*([^\n|]+)") or _detect_production_status(combined_txt, cat)
+    if prod_status_val == "IN PRODUCTION":
+        lines.append(f"<b>◈</b>  {fmt('Production Status')}: <b>🎬 IN PRODUCTION</b>")
+    if prod_stage and prod_stage.upper() != "IN PRODUCTION":
         lines.append(f"<b>◈</b>  {fmt('Production')}: <b>{escape(prod_stage)}</b>")
     if shoot_plan:
         lines.append(f"<b>◈</b>  {fmt('Shooting Plan')}: <b>{escape(shoot_plan)}</b>")
@@ -2716,13 +2824,15 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
     if music_sub:
         lines.append(f"<b>◈</b>  {fmt('Music')}: <b>{escape(music_sub)}</b>")
 
-    lines.append(f"<b>◈</b>  {fmt('OG Language')}: <b>{escape(og_val)}</b>")
+    og_clean = "Unconfirmed / TBA" if (not og_val or og_val.upper() == "TBA") else og_val
+    langs_clean = "Unconfirmed / TBA" if (not langs_val or langs_val.upper() == "TBA") else langs_val
+    lines.append(f"<b>◈</b>  {fmt('OG Language')}: <b>{escape(og_clean)}</b>")
     lang_field = fmt("OTT Languages") if is_ott else fmt("Release Language")
-    lines.append(f"<b>◈</b>  {lang_field}: <b>{escape(langs_val)}</b>")
+    lines.append(f"<b>◈</b>  {lang_field}: <b>{escape(langs_clean)}</b>")
 
     rating_val = item.get("rating")
-    imdb_line = f"<b>{rating_val} / 10</b>" if rating_val else f"<i>{fmt('Check IMDb')}</i>"
-    lines.append(f"<b>◈</b>  {fmt('IMDb')}: {imdb_line}")
+    if rating_val and not is_event_card and not is_media_subcard and not is_unconfirmed_project:
+        lines.append(f"<b>◈</b>  {fmt('IMDb')}: <b>{rating_val} / 10</b>")
     if source_name:
         lines.append(f"<b>◈</b>  {fmt('Source')}: <b>{escape(source_name)}</b>")
 
@@ -2731,7 +2841,7 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
 
     # Clean summary note (strip internal meta prefix lines if coming from stored overview)
     clean_note = re.sub(
-        r"^(?:(?:Director|Actor\(s\)|Production House|Stage|Shooting Plan|Expected Shoot|Music|Event|Event Status|Venue|Chief Guest|Source|Source Tier|Verified|Original Date|Published|Sources):[^\n]+\n?)+",
+        r"^(?:(?:Director|Actor\(s\)|Production House|Production Status|Status|Confirmation|Stage|Shooting Plan|Expected Shoot|Music|Event|Event Status|Venue|Chief Guest|Source|Source Tier|Verified|Original Date|Published|Sources):[^\n]+\n?)+",
         "",
         overview_raw or headline_raw,
     ).strip()
@@ -3132,7 +3242,19 @@ async def post_new_updates_to_channel(
         fresh.append(verified_it)
 
     if not fresh:
-        return 0, "All caught up — no new verified releases"
+        return 0, "All caught up — no new verified future updates"
+
+    # Prioritize trust & 2027+ relevance: official > reliable > standard, corroborated outlets, 2027+ dated first
+    _tier_rank = {"official": 0, "reliable": 1, "standard": 2}
+    _state_rank = {"upcoming": 0, "postponed": 1, "pending": 2}
+    fresh.sort(
+        key=lambda x: (
+            _tier_rank.get(str(x.get("source_tier") or "standard"), 3),
+            -int(x.get("corroborated_sources") or 1),
+            0 if int(x.get("target_year") or 0) >= 2027 else 1,
+            _state_rank.get(str(x.get("global_state") or "pending"), 2),
+        )
+    )
 
     posted = 0
     to_post = fresh[:max_posts]
@@ -3166,6 +3288,12 @@ async def post_new_updates_to_channel(
             meta_lines.append(f"Chief Guest: {enriched['chief_guest']}")
         if enriched.get("source_name") and "Source:" not in store_overview:
             meta_lines.append(f"Source: {enriched['source_name']}")
+        if enriched.get("lifecycle_status") and "Status:" not in store_overview:
+            meta_lines.append(f"Status: {enriched['lifecycle_status']}")
+        if enriched.get("production_status") and "Production Status:" not in store_overview:
+            meta_lines.append(f"Production Status: {enriched['production_status']}")
+        if enriched.get("confirmation_level") and "Confirmation:" not in store_overview:
+            meta_lines.append(f"Confirmation: {enriched['confirmation_level']}")
         if enriched.get("source_tier") and "Source Tier:" not in store_overview:
             meta_lines.append(f"Source Tier: {enriched['source_tier']}")
         if enriched.get("original_date") and "Original Date:" not in store_overview:
