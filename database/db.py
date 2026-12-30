@@ -636,6 +636,9 @@ async def init_db() -> None:
                 lb_url TEXT DEFAULT '',
                 year TEXT DEFAULT '',
                 rating TEXT DEFAULT '',
+                languages TEXT DEFAULT '',
+                og_language TEXT DEFAULT '',
+                country_flag TEXT DEFAULT '',
                 posted_at INTEGER NOT NULL
             )
             """
@@ -650,6 +653,9 @@ async def init_db() -> None:
                 "lb_url": "TEXT DEFAULT ''",
                 "year": "TEXT DEFAULT ''",
                 "rating": "TEXT DEFAULT ''",
+                "languages": "TEXT DEFAULT ''",
+                "og_language": "TEXT DEFAULT ''",
+                "country_flag": "TEXT DEFAULT ''",
             },
         )
         await db.execute(
@@ -1442,14 +1448,17 @@ async def _restore_posted_updates_from_mongo() -> None:
                 str(doc.get("lb_url") or ""),
                 str(doc.get("year") or ""),
                 str(doc.get("rating") or ""),
+                str(doc.get("languages") or ""),
+                str(doc.get("og_language") or ""),
+                str(doc.get("country_flag") or ""),
                 int(doc.get("posted_at") or 0),
             ))
         if rows:
             async with aiosqlite.connect(DATABASE_PATH) as db:
                 await db.executemany(
                     "INSERT OR IGNORE INTO posted_updates "
-                    "(update_key, category, title, platform, release_date, url, poster, overview, imdb_id, lb_url, year, rating, posted_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "(update_key, category, title, platform, release_date, url, poster, overview, imdb_id, lb_url, year, rating, languages, og_language, country_flag, posted_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     rows,
                 )
                 await db.commit()
@@ -1512,18 +1521,22 @@ async def mark_update_posted(
     lb_url: str = "",
     year: str = "",
     rating: str = "",
+    languages: str = "",
+    og_language: str = "",
+    country_flag: str = "",
 ) -> None:
     now = int(time.time())
     r_str = "" if rating is None else str(rating)
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
             "INSERT INTO posted_updates "
-            "(update_key, category, title, platform, release_date, url, poster, overview, imdb_id, lb_url, year, rating, posted_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "(update_key, category, title, platform, release_date, url, poster, overview, imdb_id, lb_url, year, rating, languages, og_language, country_flag, posted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(update_key) DO UPDATE SET "
             "title=excluded.title, platform=excluded.platform, release_date=excluded.release_date, "
             "url=excluded.url, poster=excluded.poster, overview=excluded.overview, "
-            "imdb_id=excluded.imdb_id, lb_url=excluded.lb_url, year=excluded.year, rating=excluded.rating",
+            "imdb_id=excluded.imdb_id, lb_url=excluded.lb_url, year=excluded.year, rating=excluded.rating, "
+            "languages=excluded.languages, og_language=excluded.og_language, country_flag=excluded.country_flag",
             (
                 update_key,
                 category,
@@ -1537,6 +1550,9 @@ async def mark_update_posted(
                 lb_url[:300],
                 year[:16],
                 r_str[:16],
+                languages[:200],
+                og_language[:60],
+                country_flag[:60],
                 now,
             ),
         )
@@ -1559,6 +1575,9 @@ async def mark_update_posted(
                         "lb_url": lb_url[:300],
                         "year": year[:16],
                         "rating": r_str[:16],
+                        "languages": languages[:200],
+                        "og_language": og_language[:60],
+                        "country_flag": country_flag[:60],
                         "posted_at": now,
                     }
                 },
