@@ -417,7 +417,7 @@ async def _run_channel_release_updates(bot: Bot) -> None:
             post_new_updates_to_channel,
             post_weekly_ott_digest_to_channel,
         )
-        await post_new_updates_to_channel(bot, force=False, max_posts=4)
+        await post_new_updates_to_channel(bot, force=False, max_posts=6)
         await post_weekly_ott_digest_to_channel(bot, force=False)
         await post_monthly_roundup_to_channel(bot, force=False)
     except Exception as exc:
