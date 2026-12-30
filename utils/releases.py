@@ -134,6 +134,191 @@ def _detect_platforms(text: str) -> str:
     return " / ".join(found[:3]) if found else ""
 
 
+_LANG_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("Malayalam", ("malayalam", "mollywood")),
+    ("Tamil", ("tamil", "kollywood")),
+    ("Telugu", ("telugu", "tollywood")),
+    ("Hindi", ("hindi", "bollywood")),
+    ("Kannada", ("kannada", "sandalwood")),
+    ("Bengali", ("bengali", "bangla")),
+    ("Marathi", ("marathi",)),
+    ("Punjabi", ("punjabi",)),
+    ("Gujarati", ("gujarati",)),
+    ("Odia", ("odia", "oriya")),
+    ("Assamese", ("assamese",)),
+    ("Korean", ("korean", "k-drama", "kdrama")),
+    ("Japanese", ("japanese", "anime", "j-drama", "jdrama")),
+    ("Spanish", ("spanish",)),
+    ("French", ("french",)),
+    ("German", ("german",)),
+    ("Italian", ("italian",)),
+    ("Chinese", ("chinese", "mandarin")),
+    ("Cantonese", ("cantonese",)),
+    ("Thai", ("thai",)),
+    ("Indonesian", ("indonesian",)),
+    ("Turkish", ("turkish",)),
+    ("Arabic", ("arabic",)),
+    ("Persian", ("persian", "farsi")),
+    ("Russian", ("russian",)),
+    ("Portuguese", ("portuguese",)),
+    ("Polish", ("polish",)),
+    ("Swedish", ("swedish",)),
+    ("Danish", ("danish",)),
+    ("Norwegian", ("norwegian",)),
+    ("Dutch", ("dutch",)),
+    ("English", ("english", "hollywood")),
+]
+
+_TMDB_LANG_MAP: dict[str, str] = {
+    "ml": "Malayalam", "ta": "Tamil", "te": "Telugu", "hi": "Hindi",
+    "kn": "Kannada", "bn": "Bengali", "mr": "Marathi", "pa": "Punjabi",
+    "gu": "Gujarati", "or": "Odia", "as": "Assamese", "en": "English",
+    "ko": "Korean", "ja": "Japanese", "es": "Spanish", "fr": "French",
+    "de": "German", "it": "Italian", "zh": "Chinese", "cn": "Cantonese",
+    "th": "Thai", "id": "Indonesian", "tr": "Turkish", "ar": "Arabic",
+    "fa": "Persian", "ru": "Russian", "pt": "Portuguese", "pl": "Polish",
+    "sv": "Swedish", "da": "Danish", "no": "Norwegian", "nl": "Dutch",
+}
+
+_INDIAN_LANGS = {
+    "Malayalam", "Tamil", "Telugu", "Hindi", "Kannada",
+    "Bengali", "Marathi", "Punjabi", "Gujarati", "Odia", "Assamese",
+}
+
+_COUNTRY_FLAGS: list[tuple[str, str, tuple[str, ...]]] = [
+    ("🇮🇳", "India", ("india", "indian", "bollywood", "mollywood", "kollywood", "tollywood", "sandalwood", "pan-india", "pan india", "kerala", "chennai", "hyderabad", "mumbai")),
+    ("🇰🇷", "South Korea", ("south korea", "korea", "korean", "k-drama", "kdrama")),
+    ("🇯🇵", "Japan", ("japan", "japanese", "anime", "j-drama", "jdrama")),
+    ("🇬🇧", "UK", ("united kingdom", "british", "uk film", "england")),
+    ("🇺🇸", "USA", ("united states", "usa", "hollywood", "american")),
+    ("🇫🇷", "France", ("france", "french")),
+    ("🇪🇸", "Spain", ("spain", "spanish")),
+    ("🇩🇪", "Germany", ("germany", "german")),
+    ("🇮🇹", "Italy", ("italy", "italian")),
+    ("🇨🇳", "China", ("china", "chinese", "mandarin")),
+    ("🇭🇰", "Hong Kong", ("hong kong", "cantonese")),
+    ("🇹🇭", "Thailand", ("thailand", "thai")),
+    ("🇮🇩", "Indonesia", ("indonesia", "indonesian")),
+    ("🇹🇷", "Turkey", ("turkey", "turkish")),
+    ("🇮🇷", "Iran", ("iran", "iranian", "persian", "farsi")),
+    ("🇧🇷", "Brazil", ("brazil", "brazilian")),
+    ("🇲🇽", "Mexico", ("mexico", "mexican")),
+    ("🇵🇹", "Portugal", ("portugal", "portuguese")),
+    ("🇷🇺", "Russia", ("russia", "russian")),
+    ("🇵🇱", "Poland", ("poland", "polish")),
+    ("🇨🇦", "Canada", ("canada", "canadian")),
+    ("🇦🇺", "Australia", ("australia", "australian")),
+    ("🇸🇪", "Sweden", ("sweden", "swedish")),
+    ("🇩🇰", "Denmark", ("denmark", "danish")),
+    ("🇳🇴", "Norway", ("norway", "norwegian")),
+    ("🇳🇱", "Netherlands", ("netherlands", "dutch")),
+    ("🇪🇬", "Egypt", ("egypt", "arabic")),
+]
+
+_ISO_COUNTRY_FLAG: dict[str, tuple[str, str]] = {
+    "IN": ("🇮🇳", "India"), "US": ("🇺🇸", "USA"), "GB": ("🇬🇧", "UK"),
+    "KR": ("🇰🇷", "South Korea"), "JP": ("🇯🇵", "Japan"), "FR": ("🇫🇷", "France"),
+    "ES": ("🇪🇸", "Spain"), "DE": ("🇩🇪", "Germany"), "IT": ("🇮🇹", "Italy"),
+    "CN": ("🇨🇳", "China"), "HK": ("🇭🇰", "Hong Kong"), "TH": ("🇹🇭", "Thailand"),
+    "ID": ("🇮🇩", "Indonesia"), "TR": ("🇹🇷", "Turkey"), "IR": ("🇮🇷", "Iran"),
+    "BR": ("🇧🇷", "Brazil"), "MX": ("🇲🇽", "Mexico"), "PT": ("🇵🇹", "Portugal"),
+    "RU": ("🇷🇺", "Russia"), "PL": ("🇵🇱", "Poland"), "CA": ("🇨🇦", "Canada"),
+    "AU": ("🇦🇺", "Australia"), "SE": ("🇸🇪", "Sweden"), "DK": ("🇩🇰", "Denmark"),
+    "NO": ("🇳🇴", "Norway"), "NL": ("🇳🇱", "Netherlands"), "EG": ("🇪🇬", "Egypt"),
+}
+
+_LANG_DEFAULT_COUNTRY: dict[str, tuple[str, str]] = {
+    "Korean": ("🇰🇷", "South Korea"), "Japanese": ("🇯🇵", "Japan"),
+    "Spanish": ("🇪🇸", "Spain"), "French": ("🇫🇷", "France"),
+    "German": ("🇩🇪", "Germany"), "Italian": ("🇮🇹", "Italy"),
+    "Chinese": ("🇨🇳", "China"), "Cantonese": ("🇭🇰", "Hong Kong"),
+    "Thai": ("🇹🇭", "Thailand"), "Indonesian": ("🇮🇩", "Indonesia"),
+    "Turkish": ("🇹🇷", "Turkey"), "Arabic": ("🇪🇬", "Arabic World"),
+    "Persian": ("🇮🇷", "Iran"), "Russian": ("🇷🇺", "Russia"),
+    "Portuguese": ("🇧🇷", "Brazil"), "Polish": ("🇵🇱", "Poland"),
+    "Swedish": ("🇸🇪", "Sweden"), "Danish": ("🇩🇰", "Denmark"),
+    "Norwegian": ("🇳🇴", "Norway"), "Dutch": ("🇳🇱", "Netherlands"),
+    "English": ("🇺🇸", "USA"),
+}
+
+_INDIAN_PLATFORMS = {"JioHotstar", "SonyLIV", "ZEE5", "Aha", "Sun NXT", "ManoramaMAX"}
+
+
+def _detect_languages_list(text: str) -> list[str]:
+    low = (text or "").lower()
+    found: list[str] = []
+    for label, needles in _LANG_RULES:
+        for n in needles:
+            if re.search(rf"\b{re.escape(n)}\b", low):
+                if label not in found:
+                    found.append(label)
+                break
+    return found
+
+
+def _infer_meta_lang_and_country(
+    text: str,
+    platform: str = "",
+    raw_languages: str = "",
+    raw_country: str = "",
+    tmdb_orig_lang: str = "",
+) -> tuple[str, str, str]:
+    """Returns (release_languages_str, og_language_str, country_flag_label)."""
+    detected = _detect_languages_list(f"{raw_languages} {text}")
+    og_lang = ""
+    if tmdb_orig_lang:
+        og_lang = _TMDB_LANG_MAP.get(tmdb_orig_lang.lower().strip(), tmdb_orig_lang.upper())
+    elif raw_languages:
+        first_part = raw_languages.split(",")[0].strip()
+        if first_part and first_part.upper() != "N/A":
+            og_lang = first_part
+    if not og_lang and detected:
+        og_lang = detected[0]
+    if og_lang and og_lang not in detected:
+        detected.insert(0, og_lang)
+
+    if detected:
+        langs_str = ", ".join(detected[:6])
+    elif re.search(r"\b(pan[-\s]?india|multi[-\s]?lang\w*)\b", (text or "").lower()):
+        langs_str = "Multi-Language (Pan-India)"
+        if not og_lang:
+            og_lang = "Indian"
+    else:
+        langs_str = "TBA"
+    if not og_lang:
+        og_lang = langs_str if langs_str != "TBA" else "TBA"
+
+    # Country & flag resolution (prioritize India explicitly!)
+    low_country = (raw_country or "").lower()
+    low_text = (text or "").lower()
+    flag, country_name = "", ""
+    # Check ISO country code first (e.g. "IN", "US")
+    if raw_country and raw_country.strip().upper() in _ISO_COUNTRY_FLAG:
+        flag, country_name = _ISO_COUNTRY_FLAG[raw_country.strip().upper()]
+    if not flag and low_country:
+        for fl, nm, needles in _COUNTRY_FLAGS:
+            if any(re.search(rf"\b{re.escape(n)}\b", low_country) for n in needles):
+                flag, country_name = fl, nm
+                break
+    if not flag and og_lang in _INDIAN_LANGS:
+        flag, country_name = "🇮🇳", "India"
+    if not flag and any(l in _INDIAN_LANGS for l in detected):
+        flag, country_name = "🇮🇳", "India"
+    if not flag and any(p in (platform or "") for p in _INDIAN_PLATFORMS):
+        flag, country_name = "🇮🇳", "India"
+    if not flag:
+        for fl, nm, needles in _COUNTRY_FLAGS:
+            if any(re.search(rf"\b{re.escape(n)}\b", low_text) for n in needles):
+                flag, country_name = fl, nm
+                break
+    if not flag and og_lang in _LANG_DEFAULT_COUNTRY:
+        flag, country_name = _LANG_DEFAULT_COUNTRY[og_lang]
+    if not flag:
+        flag, country_name = "🌐", "International"
+
+    return langs_str, og_lang, f"{flag} {country_name}"
+
+
 def _extract_release_date(text: str) -> str:
     for pat in _DATE_PATTERNS:
         m = pat.search(text)
@@ -233,6 +418,7 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 if resolved_cat == "news"
                 else "Theatres / TBA"
             )
+            langs_str, og_lang, country_flag = _infer_meta_lang_and_country(headline, platform=platform)
             items.append({
                 "update_key": key,
                 "category": resolved_cat,
@@ -249,6 +435,9 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 "imdb_id": "",
                 "lb_url": "",
                 "year": "",
+                "languages": langs_str,
+                "og_language": og_lang,
+                "country_flag": country_flag,
             })
             count += 1
             if count >= limit_per_feed:
@@ -327,6 +516,15 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
             poster_path = m.get("poster_path") or ""
             poster = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else ""
             platform = await _fetch_tmdb_providers(session, int(tid)) if category == "ott" else "Theatres"
+            orig_lang_code = str(m.get("original_language") or "").strip()
+            origin_countries = m.get("origin_country") or []
+            raw_cc = str(origin_countries[0]) if origin_countries else ""
+            langs_str, og_lang, country_flag = _infer_meta_lang_and_country(
+                f"{title} {m.get('overview') or ''}",
+                platform=platform,
+                raw_country=raw_cc,
+                tmdb_orig_lang=orig_lang_code,
+            )
             out.append({
                 "update_key": _make_update_key(category, f"tmdb_{tid}"),
                 "category": category,
@@ -342,6 +540,9 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
                 "imdb_id": "",
                 "lb_url": f"https://letterboxd.com/tmdb/{tid}/",
                 "year": year,
+                "languages": langs_str,
+                "og_language": og_lang,
+                "country_flag": country_flag,
             })
     return out
 
@@ -386,6 +587,29 @@ async def _enrich_with_imdb(item: dict) -> dict:
                 enriched["lb_url"] = str(movie.get("lb_url"))
             if movie.get("plot") and not enriched.get("overview"):
                 enriched["overview"] = str(movie.get("plot"))
+            raw_omdb_lang = str(movie.get("language") or "")
+            raw_omdb_country = str(movie.get("country") or "")
+            l_str, og_l, c_flag = _infer_meta_lang_and_country(
+                f"{enriched.get('headline') or ''} {enriched.get('overview') or ''}",
+                platform=str(enriched.get("platform") or ""),
+                raw_languages=raw_omdb_lang or str(enriched.get("languages") if enriched.get("languages") != "TBA" else ""),
+                raw_country=raw_omdb_country,
+                tmdb_orig_lang="",
+            )
+            if l_str and (enriched.get("languages") in ("", "TBA") or raw_omdb_lang):
+                enriched["languages"] = l_str
+            if og_l and (enriched.get("og_language") in ("", "TBA") or raw_omdb_lang):
+                enriched["og_language"] = og_l
+            if c_flag and (enriched.get("country_flag") in ("", "🌐 International") or raw_omdb_country):
+                enriched["country_flag"] = c_flag
+    if not enriched.get("country_flag"):
+        l_str, og_l, c_flag = _infer_meta_lang_and_country(
+            f"{enriched.get('headline') or ''} {enriched.get('overview') or ''}",
+            platform=str(enriched.get("platform") or ""),
+        )
+        enriched["languages"] = enriched.get("languages") or l_str
+        enriched["og_language"] = enriched.get("og_language") or og_l
+        enriched["country_flag"] = c_flag
     if not enriched.get("lb_url"):
         enriched["lb_url"] = f"https://letterboxd.com/search/{quote(enriched['title'])}/"
     return enriched
@@ -410,15 +634,35 @@ def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup
     status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>" if is_rumour else f"<b>✅ {fmt('CONFIRMED')}</b>"
     title = escape(str(item.get("title") or "Movie Update"))
     year = escape(str(item.get("year") or ""))
-    title_line = f"<b>{title}</b> ({year})" if year else f"<b>{title}</b>"
     platform = escape(str(item.get("platform") or "TBA"))
     rel_date = escape(str(item.get("release_date") or "TBA"))
     rating_val = item.get("rating")
     imdb_line = f"<b>{rating_val} / 10</b>" if rating_val else f"<i>{fmt('Check IMDb')}</i>"
 
+    langs_val = str(item.get("languages") or "").strip()
+    og_val = str(item.get("og_language") or "").strip()
+    c_flag_val = str(item.get("country_flag") or "").strip()
+    if not c_flag_val or not langs_val or not og_val:
+        inf_l, inf_og, inf_cf = _infer_meta_lang_and_country(
+            f"{item.get('headline') or ''} {item.get('overview') or ''} {item.get('title') or ''}",
+            platform=str(item.get("platform") or ""),
+            raw_languages=langs_val if langs_val != "TBA" else "",
+        )
+        langs_val = langs_val or inf_l
+        og_val = og_val or inf_og
+        c_flag_val = c_flag_val or inf_cf
+    flag_only = c_flag_val.split(" ", 1)[0] if c_flag_val else "🌐"
+    title_line = f"{flag_only} <b>{title}</b> ({year})" if year else f"{flag_only} <b>{title}</b>"
+
+    lang_lines = f"<b>◈</b>  {fmt('OG Language')}: <b>{escape(og_val)}</b>\n"
+    if cat == "ott":
+        lang_lines += f"<b>◈</b>  {fmt('OTT Languages')}: <b>{escape(langs_val)}</b>\n"
+    else:
+        lang_lines += f"<b>◈</b>  {fmt('Release Language')}: <b>{escape(langs_val)}</b>\n"
+
     raw_note = (item.get("overview") or item.get("headline") or "").strip()
-    if len(raw_note) > 260:
-        raw_note = raw_note[:257].rsplit(" ", 1)[0] + "…"
+    if len(raw_note) > 220:
+        raw_note = raw_note[:217].rsplit(" ", 1)[0] + "…"
     note_block = f"\n<blockquote>{escape(raw_note)}</blockquote>" if raw_note else ""
 
     caption = (
@@ -426,6 +670,8 @@ def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup
         f"{DIVIDER}\n"
         f"{title_line}\n\n"
         f"<b>◈</b>  {fmt('Status')}: {status_badge}\n"
+        f"<b>◈</b>  {fmt('Country')}: <b>{escape(c_flag_val)}</b>\n"
+        f"{lang_lines}"
         f"<b>◈</b>  {fmt('Type / Platform')}: <b>{platform}</b>\n"
         f"<b>◈</b>  {fmt('Date')}: <b>{rel_date}</b>\n"
         f"<b>◈</b>  {fmt('IMDb')}: {imdb_line}\n"
@@ -518,15 +764,32 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
 
     is_rumour = _is_rumour_text(f"{title} {overview}", str(item.get("category") or ""))
     status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>" if is_rumour else f"<b>✅ {fmt('CONFIRMED')}</b>"
+    langs_val = str(item.get("languages") or "").strip()
+    og_val = str(item.get("og_language") or "").strip()
+    c_flag_val = str(item.get("country_flag") or "").strip()
+    if not c_flag_val or not langs_val or not og_val:
+        inf_l, inf_og, inf_cf = _infer_meta_lang_and_country(
+            f"{title} {overview}",
+            platform=platform,
+            raw_languages=langs_val if langs_val != "TBA" else "",
+        )
+        langs_val = langs_val or inf_l
+        og_val = og_val or inf_og
+        c_flag_val = c_flag_val or inf_cf
+    flag_only = c_flag_val.split(" ", 1)[0] if c_flag_val else "🌐"
+    lang_lbl = fmt("OTT Languages") if str(item.get("category") or "") == "ott" else fmt("Release Language")
     # mode == "src" (or any other release detail tap)
-    title_line = f"<b>{escape(title)}</b> ({escape(year)})" if year else f"<b>{escape(title)}</b>"
-    note_block = f"\n<blockquote>{escape(overview[:600])}</blockquote>" if overview else ""
+    title_line = f"{flag_only} <b>{escape(title)}</b> ({escape(year)})" if year else f"{flag_only} <b>{escape(title)}</b>"
+    note_block = f"\n<blockquote>{escape(overview[:520])}</blockquote>" if overview else ""
     rating_line = f"<b>{escape(str(rating))} / 10</b>" if rating else f"<i>{fmt('Check IMDb')}</i>"
     caption = (
         f"<b>📰 {fmt('RELEASE UPDATE DETAILS')}</b>\n"
         f"{DIVIDER}\n"
         f"{title_line}\n\n"
         f"<b>◈</b>  {fmt('Status')}: {status_badge}\n"
+        f"<b>◈</b>  {fmt('Country')}: <b>{escape(c_flag_val)}</b>\n"
+        f"<b>◈</b>  {fmt('OG Language')}: <b>{escape(og_val)}</b>\n"
+        f"<b>◈</b>  {lang_lbl}: <b>{escape(langs_val)}</b>\n"
         f"<b>◈</b>  {fmt('Type / Platform')}: <b>{escape(platform)}</b>\n"
         f"<b>◈</b>  {fmt('Date')}: <b>{escape(rel_date)}</b>\n"
         f"<b>◈</b>  {fmt('IMDb')}: {rating_line}"
@@ -687,6 +950,9 @@ async def post_new_updates_to_channel(
                 lb_url=str(enriched.get("lb_url") or ""),
                 year=str(enriched.get("year") or ""),
                 rating="" if enriched.get("rating") is None else str(enriched.get("rating")),
+                languages=str(enriched.get("languages") or ""),
+                og_language=str(enriched.get("og_language") or ""),
+                country_flag=str(enriched.get("country_flag") or ""),
             )
             await _send_channel_item(bot, target, enriched)
             posted += 1
