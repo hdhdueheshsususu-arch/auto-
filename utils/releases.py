@@ -46,35 +46,39 @@ _HEADERS = {
 RSS_FEEDS: list[tuple[str, str]] = [
     (
         "ott",
-        "https://news.google.com/rss/search?q=OTT+release+confirmed+OR+release+date+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+OTT+release+date+OR+pending+OTT+release+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+Sun+NXT+OR+ManoramaMAX&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "ott",
-        "https://news.google.com/rss/search?q=streaming+release+date+movie+Netflix+OR+Max+OR+Apple+TV+OR+Hulu+OR+Prime+Video+OR+Disney&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=upcoming+streaming+release+date+movie+Netflix+OR+Max+OR+Apple+TV+OR+Hulu+OR+Prime+Video+OR+Disney&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "upcoming",
-        "https://news.google.com/rss/search?q=movie+release+date+announced+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+OR+Korean+OR+Anime&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+release+date+announced+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood+OR+Korean+OR+Anime&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "postponed",
+        "https://news.google.com/rss/search?q=movie+OR+OTT+release+postponed+OR+delayed+OR+rescheduled+OR+pushed+back+OR+new+release+date+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "pending",
+        "https://news.google.com/rss/search?q=movie+OTT+release+pending+OR+awaited+OR+awaiting+date+OR+yet+to+release+OR+delayed+OTT+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "teaser",
-        "https://news.google.com/rss/search?q=official+teaser+released+movie+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+official+teaser+OR+glimpse+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "trailer",
-        "https://news.google.com/rss/search?q=official+trailer+released+movie+worldwide+OR+Hollywood+OR+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+official+trailer+worldwide+OR+Hollywood+OR+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada&hl=en-US&gl=US&ceid=US:en",
     ),
     (
         "song",
-        "https://news.google.com/rss/search?q=new+movie+song+OR+soundtrack+OR+music+album+OR+OST+released+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+first+single+OR+promo+song+OR+soundtrack+OR+music+album+OR+OST+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "rumour",
-        "https://news.google.com/rss/search?q=movie+rumour+OR+rumor+OR+buzz+OR+reportedly+OR+in+talks+OR+speculated+OTT+release&hl=en-IN&gl=IN&ceid=IN:en",
-    ),
-    (
-        "news",
-        "https://news.google.com/rss/search?q=new+movie+announced+OR+first+look+OR+box+office+Malayalam+OR+Tamil+OR+Hindi+OR+Hollywood+OR+Korean&hl=en-US&gl=US&ceid=US:en",
+        "https://news.google.com/rss/search?q=upcoming+movie+OR+OTT+release+rumour+OR+rumor+OR+buzz+OR+reportedly+OR+tentative+OR+in+talks&hl=en-IN&gl=IN&ceid=IN:en",
     ),
 ]
 
@@ -83,11 +87,105 @@ _RUMOUR_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+_POSTPONED_RE = re.compile(
+    r"\b(postponed?|delay(?:ed|s)?|pushed\s+back|reschedul(?:ed|e|es)|deferred|put\s+on\s+hold|release\s+(?:shifted|pushed|moved|deferred)|new\s+release\s+date|revised\s+release\s+date|moved\s+to|shifted\s+to|stalled|indefinitely\s+delayed)\b",
+    re.IGNORECASE,
+)
+
+_PENDING_RE = re.compile(
+    r"\b(pending|await(?:ed|ing)|long[-\s]?awaited|long[-\s]?delayed|yet\s+to\s+(?:release|stream|arrive|hit)|no\s+release\s+date|(?:ott|release)\s+date\s+(?:tba|awaited|pending|not\s+announced)|digital\s+rights|streaming\s+rights|censor\s+cleared|cleared\s+censor|finally\s+(?:releasing|hitting|coming)|overdue|shelved.*reviv\w*|still\s+waiting)\b",
+    re.IGNORECASE,
+)
+
+_HARD_RELEASED_RE = re.compile(
+    r"\b("
+    r"now\s+streaming|streaming\s+now|is\s+streaming|currently\s+streaming|available\s+to\s+stream|"
+    r"out\s+now|in\s+theatr(?:e|es)\s+now|in\s+cinemas\s+now|hits\s+theatr(?:e|es)\s+today|"
+    r"box\s+office\s+(?:collection|collections|verdict|report|numbers?|hit|flop|clash|day)|"
+    r"bo\s+collection|day\s*\d+\s+collection|opening\s+day\s+collection|opening\s+weekend\s+(?:collection|gross)|"
+    r"worldwide\s+gross|grosses?\s+rs|grossed\s+rs|crore\s+club|cross(?:es|ed)\s+rs\s*\d+|"
+    r"mints\s+rs|earns\s+rs|movie\s+review|film\s+review|ott\s+review|review:|hit\s+or\s+flop|"
+    r"ending\s+explained|climax\s+explained|spoiler[s]?|recap|throwback|anniversary|"
+    r"years\s+ago|months\s+ago|completed\s+\d+\s+days|\d+\s+days\s+in\s+theatr(?:e|es)|\d+\s+years\s+of|"
+    r"trivia|behind\s+the\s+scenes|bloopers|deleted\s+scene|full\s+movie\s+out"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SOFT_PAST_RE = re.compile(
+    r"\b(already\s+released|released\s+last\s+(?:week|month|year|friday)|released\s+yesterday|box\s+office)\b",
+    re.IGNORECASE,
+)
+
+_FUTURE_OVERRIDE_RE = re.compile(
+    r"\b(upcoming|postponed?|delay(?:ed|s)?|pending|reschedul(?:ed|e)|pushed\s+back|new\s+release\s+date|await(?:ed|ing)|yet\s+to|ott\s+(?:release|debut|premiere|streaming|date))\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_DATE_FORMATS = (
+    "%B %d, %Y",
+    "%b %d, %Y",
+    "%B %d %Y",
+    "%b %d %Y",
+    "%d %B %Y",
+    "%d %b %Y",
+    "%Y-%m-%d",
+)
+
 
 def _is_rumour_text(text: str, category: str = "") -> bool:
     if category == "rumour":
         return True
     return bool(_RUMOUR_PATTERNS.search(text or ""))
+
+
+def _parse_release_date_obj(raw_date: str) -> tuple[datetime.date | None, bool]:
+    s = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", (raw_date or "").strip(), flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s)
+    if not s:
+        return None, False
+    for fmt_str in _EXPLICIT_DATE_FORMATS:
+        try:
+            return datetime.datetime.strptime(s, fmt_str).date(), True
+        except ValueError:
+            continue
+    return None, False
+
+
+def _is_already_released(headline: str, release_date_str: str = "") -> bool:
+    """Return True if an item is already released, a box office report, review, or past recap."""
+    text = (headline or "").strip()
+    if not text:
+        return True
+    if _HARD_RELEASED_RE.search(text):
+        return True
+
+    has_future_or_pending = bool(_FUTURE_OVERRIDE_RE.search(text)) or bool(_POSTPONED_RE.search(text)) or bool(_PENDING_RE.search(text))
+    if _SOFT_PAST_RE.search(text) and not has_future_or_pending:
+        return True
+
+    today = datetime.date.today()
+    # Check explicit full date extracted from headline/release_date_str
+    parsed, has_year = _parse_release_date_obj(release_date_str)
+    if parsed and has_year and parsed < today and not has_future_or_pending:
+        return True
+
+    # Catch "released on <Month Day, Year>" / "released on <Month Day>" inside headline
+    rel_on = re.search(
+        r"\breleased\s+on\s+((?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+20\d{2})?)",
+        text,
+        re.IGNORECASE,
+    )
+    if rel_on and not has_future_or_pending:
+        cand = rel_on.group(1)
+        p_dt, p_has_year = _parse_release_date_obj(cand)
+        if p_dt and p_has_year and p_dt < today:
+            return True
+        if not p_has_year:
+            p_dt_yr, _ = _parse_release_date_obj(f"{cand} {today.year}")
+            if p_dt_yr and p_dt_yr < today:
+                return True
+    return False
 
 _OTT_PLATFORMS = [
     ("JioHotstar", ("jiohotstar", "jio hotstar", "disney+ hotstar", "hotstar", "jiocinema", "jio cinema")),
@@ -449,7 +547,7 @@ def _extract_movie_query(headline: str) -> str:
         flags=re.IGNORECASE,
     )
     cand = _NOISE_TAIL.sub("", cand)
-    cand = re.sub(r"\s+(?:ott|movie|film|series|web series|season \d+|teaser|trailer|song|album).*$", "", cand, flags=re.IGNORECASE)
+    cand = re.sub(r"\s+(?:ott|movie|film|series|web series|season \d+|teaser|trailer|song|album|postponed?|delayed?|rescheduled?|pushed back|pending|awaited|release date).*$", "", cand, flags=re.IGNORECASE)
     cand = cand.strip(" :,-–—|'")
     if _is_clean_movie_candidate(cand) and len(cand.split()) <= 5:
         return cand
@@ -491,21 +589,33 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 continue
             platform = _detect_platforms(headline)
             release_date = _extract_release_date(headline)
+            if _is_already_released(headline, release_date):
+                continue
             movie_query = _extract_movie_query(headline)
             key = _make_update_key(category, movie_query or headline[:80])
             if key in seen_local:
                 continue
             seen_local.add(key)
             is_rumour = _is_rumour_text(headline, category)
+            is_postponed = category == "postponed" or bool(_POSTPONED_RE.search(headline))
+            is_pending = category == "pending" or bool(_PENDING_RE.search(headline))
             resolved_cat = (
                 "rumour"
                 if category == "rumour"
+                else "postponed"
+                if is_postponed
+                else "pending"
+                if (category == "pending" or (is_pending and not platform and category != "ott"))
                 else "ott"
                 if (category == "ott" or platform)
-                else category if category in ("teaser", "trailer", "song", "news", "upcoming") else "upcoming"
+                else category if category in ("teaser", "trailer", "song", "upcoming") else "upcoming"
             )
             default_plat = (
-                "OTT"
+                "Postponed / New Date"
+                if resolved_cat == "postponed"
+                else "Pending / Awaited"
+                if resolved_cat == "pending"
+                else "OTT"
                 if resolved_cat == "ott"
                 else "Official Teaser"
                 if resolved_cat == "teaser"
@@ -515,8 +625,6 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 if resolved_cat == "song"
                 else "Industry Buzz"
                 if resolved_cat == "rumour"
-                else "Cinema News"
-                if resolved_cat == "news"
                 else "Theatres / TBA"
             )
             langs_str, og_lang, country_flag = _infer_meta_lang_and_country(headline, platform=platform)
@@ -524,11 +632,13 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 "update_key": key,
                 "category": resolved_cat,
                 "is_rumour": is_rumour,
+                "is_postponed": is_postponed,
+                "is_pending": is_pending,
                 "headline": headline,
                 "title": movie_query or headline[:72],
                 "movie_query": movie_query,
                 "platform": platform or default_plat,
-                "release_date": release_date or (pub_date[:16] if pub_date else "TBA"),
+                "release_date": release_date or ("TBA / Pending" if (is_pending or is_postponed) else (pub_date[:16] if pub_date else "TBA")),
                 "url": link,
                 "poster": "",
                 "overview": "",
@@ -574,15 +684,9 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
     if not TMDB_API_KEY:
         return []
     today = datetime.date.today()
-    month_start = today.replace(day=1).isoformat()
-    next_month = (today + datetime.timedelta(days=45)).isoformat()
+    today_iso = today.isoformat()
+    next_window = (today + datetime.timedelta(days=90)).isoformat()
     endpoints = [
-        (
-            "ott",
-            f"https://api.themoviedb.org/3/discover/movie?api_key={TMDB_API_KEY}"
-            f"&sort_by=popularity.desc&with_watch_monetization_types=flatrate"
-            f"&primary_release_date.gte={month_start}&primary_release_date.lte={today.isoformat()}",
-        ),
         (
             "upcoming",
             f"https://api.themoviedb.org/3/movie/upcoming?api_key={TMDB_API_KEY}&page=1",
@@ -590,8 +694,8 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
         (
             "upcoming",
             f"https://api.themoviedb.org/3/discover/movie?api_key={TMDB_API_KEY}"
-            f"&sort_by=popularity.desc&primary_release_date.gte={today.isoformat()}"
-            f"&primary_release_date.lte={next_month}",
+            f"&sort_by=popularity.desc&primary_release_date.gte={today_iso}"
+            f"&primary_release_date.lte={next_window}",
         ),
     ]
     out: list[dict] = []
@@ -604,19 +708,22 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
                 data = await resp.json()
         except Exception:
             continue
-        for m in (data.get("results") or [])[:8]:
+        for m in (data.get("results") or [])[:10]:
             tid = m.get("id")
             if not tid or tid in seen_ids:
+                continue
+            rel = str(m.get("release_date") or "").strip()
+            # Strictly upcoming only — skip movies already released before today!
+            if rel and rel < today_iso:
                 continue
             seen_ids.add(int(tid))
             title = str(m.get("title") or "").strip()
             if not title:
                 continue
-            rel = str(m.get("release_date") or "").strip()
             year = rel[:4] if len(rel) >= 4 else ""
             poster_path = m.get("poster_path") or ""
             poster = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else ""
-            platform = await _fetch_tmdb_providers(session, int(tid)) if category == "ott" else "Theatres"
+            platform = await _fetch_tmdb_providers(session, int(tid)) or "Theatres / Upcoming"
             orig_lang_code = str(m.get("original_language") or "").strip()
             origin_countries = m.get("origin_country") or []
             raw_cc = str(origin_countries[0]) if origin_countries else ""
@@ -629,10 +736,13 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
             out.append({
                 "update_key": _make_update_key(category, f"tmdb_{tid}"),
                 "category": category,
+                "is_rumour": False,
+                "is_postponed": False,
+                "is_pending": not bool(rel),
                 "headline": f"{title} ({year})" if year else title,
                 "title": title,
                 "movie_query": f"{title} {year}".strip(),
-                "platform": platform or ("OTT Streaming" if category == "ott" else "Theatres"),
+                "platform": platform,
                 "release_date": rel or "TBA",
                 "url": f"https://www.themoviedb.org/movie/{tid}",
                 "poster": poster,
@@ -730,22 +840,31 @@ async def _enrich_with_imdb(item: dict) -> dict:
 
 
 def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup]:
-    cat = str(item.get("category") or "ott")
-    is_rumour = bool(item.get("is_rumour")) or _is_rumour_text(
-        f"{item.get('headline') or ''} {item.get('overview') or ''}",
-        cat,
-    )
+    cat = str(item.get("category") or "upcoming")
+    combined_txt = f"{item.get('headline') or ''} {item.get('overview') or ''}"
+    is_rumour = bool(item.get("is_rumour")) or _is_rumour_text(combined_txt, cat)
+    is_postponed = bool(item.get("is_postponed")) or cat == "postponed" or bool(_POSTPONED_RE.search(combined_txt))
+    is_pending = bool(item.get("is_pending")) or cat == "pending" or bool(_PENDING_RE.search(combined_txt))
     header_map = {
-        "ott": f"<b>🍿 {fmt('OTT RELEASES')}</b>",
+        "ott": f"<b>🍿 {fmt('UPCOMING OTT RELEASE')}</b>",
         "upcoming": f"<b>📅 {fmt('UPCOMING RELEASE')}</b>",
+        "postponed": f"<b>⏳ {fmt('POSTPONED / NEW DATE')}</b>",
+        "pending": f"<b>🕒 {fmt('PENDING / AWAITED')}</b>",
         "teaser": f"<b>⚡ {fmt('OFFICIAL TEASER')}</b>",
         "trailer": f"<b>🎞 {fmt('OFFICIAL TRAILER')}</b>",
         "song": f"<b>🎵 {fmt('SONG / ALBUM / OST')}</b>",
         "rumour": f"<b>⚠️ {fmt('RUMOUR / BUZZ')}</b>",
-        "news": f"<b>🔥 {fmt('MOVIE UPDATE')}</b>",
+        "news": f"<b>🔥 {fmt('UPCOMING UPDATE')}</b>",
     }
-    header = header_map.get(cat, f"<b>🎬 {fmt('MOVIE UPDATE')}</b>")
-    status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>" if is_rumour else f"<b>✅ {fmt('CONFIRMED')}</b>"
+    header = header_map.get(cat, f"<b>🎬 {fmt('UPCOMING UPDATE')}</b>")
+    if is_rumour:
+        status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>"
+    elif is_postponed:
+        status_badge = f"<b>⏳ {fmt('POSTPONED')}</b>"
+    elif is_pending:
+        status_badge = f"<b>🕒 {fmt('PENDING')}</b>"
+    else:
+        status_badge = f"<b>✅ {fmt('CONFIRMED')}</b>"
     title = escape(str(item.get("title") or "Movie Update"))
     year = escape(str(item.get("year") or ""))
     platform = escape(str(item.get("platform") or "TBA"))
@@ -879,8 +998,19 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
         )
         return True
 
-    is_rumour = _is_rumour_text(f"{title} {overview}", str(item.get("category") or ""))
-    status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>" if is_rumour else f"<b>✅ {fmt('CONFIRMED')}</b>"
+    dm_cat = str(item.get("category") or "")
+    dm_txt = f"{title} {overview}"
+    is_rumour = _is_rumour_text(dm_txt, dm_cat)
+    is_postponed = dm_cat == "postponed" or bool(_POSTPONED_RE.search(dm_txt))
+    is_pending = dm_cat == "pending" or bool(_PENDING_RE.search(dm_txt))
+    if is_rumour:
+        status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>"
+    elif is_postponed:
+        status_badge = f"<b>⏳ {fmt('POSTPONED')}</b>"
+    elif is_pending:
+        status_badge = f"<b>🕒 {fmt('PENDING')}</b>"
+    else:
+        status_badge = f"<b>✅ {fmt('CONFIRMED')}</b>"
     langs_val = str(item.get("languages") or "").strip()
     og_val = str(item.get("og_language") or "").strip()
     c_flag_val = str(item.get("country_flag") or "").strip()
@@ -925,7 +1055,7 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
         InlineKeyboardButton(text=f"←  {fmt('Menu')}", callback_data="menu:home"),
     ])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
-    if poster.startswith("http"):
+    if _is_valid_poster_url(poster):
         try:
             await message.answer_photo(photo=poster, caption=caption, reply_markup=kb)
             return True
@@ -939,9 +1069,9 @@ def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup
     month_lbl = datetime.date.today().strftime("%B %Y")
     if not items:
         text = (
-            f"<b>🍿 {fmt('OTT RELEASES')} · {fmt(month_lbl.upper())}</b>\n"
+            f"<b>🍿 {fmt('UPCOMING & PENDING')} · {fmt(month_lbl.upper())}</b>\n"
             f"{DIVIDER}\n"
-            f"<blockquote>{fmt('Could not fetch live updates right now. Please try again in a moment!')}</blockquote>"
+            f"<blockquote>{fmt('Could not fetch live upcoming updates right now. Please try again in a moment!')}</blockquote>"
         )
     else:
         lines: list[str] = []
@@ -951,6 +1081,8 @@ def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup
             dt = escape(str(it.get("release_date") or "TBA"))
             badge_map = {
                 "ott": "🍿",
+                "postponed": "⏳",
+                "pending": "🕒",
                 "teaser": "⚡",
                 "trailer": "🎞",
                 "song": "🎵",
@@ -959,12 +1091,20 @@ def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup
                 "upcoming": "📅",
             }
             cat_str = str(it.get("category") or "upcoming")
+            comb = str(it.get("headline") or "")
             badge = badge_map.get(cat_str, "🎬")
-            st_tag = "⚠️ RUMOUR" if (it.get("is_rumour") or _is_rumour_text(str(it.get("headline") or ""), cat_str)) else "✅ CONFIRMED"
+            if it.get("is_rumour") or _is_rumour_text(comb, cat_str):
+                st_tag = "⚠️ RUMOUR"
+            elif it.get("is_postponed") or cat_str == "postponed" or _POSTPONED_RE.search(comb):
+                st_tag = "⏳ POSTPONED"
+            elif it.get("is_pending") or cat_str == "pending" or _PENDING_RE.search(comb):
+                st_tag = "🕒 PENDING"
+            else:
+                st_tag = "✅ CONFIRMED"
             lines.append(f"{idx}. {badge} <b>{t}</b>\n    <i>{plat}</i> · <code>{dt}</code> · {st_tag}")
         body = "\n\n".join(lines)
         text = (
-            f"<b>🍿 {fmt('OTT & NEW RELEASES')} · {fmt(month_lbl.upper())}</b>\n"
+            f"<b>🍿 {fmt('UPCOMING & PENDING RELEASES')} · {fmt(month_lbl.upper())}</b>\n"
             f"{DIVIDER}\n"
             f"{body}\n\n"
             f"<i>{fmt('Use /imdb or /letterboxd + movie name for full poster, 4★ rating & Watch Later!')}</i>"
