@@ -334,25 +334,124 @@ def _strip_source_suffix(title: str) -> str:
     return title.strip()
 
 
+_GENERIC_QUERY_RE = re.compile(
+    r"\b("
+    r"top\s*\d+|best\s+\w+|worst\s+\w+|list\s+of|what\s+to\s+watch|roundup|"
+    r"ott\s+releases?|new\s+releases?|this\s+(?:week|friday|weekend|month)|next\s+(?:week|friday|month)|"
+    r"movies?\s+releasing|releasing\s+(?:this|today|tomorrow)|streaming\s+now|now\s+streaming|"
+    r"box\s+office|upcoming\s+(?:movies?|films?|releases?)|watch\s+online|full\s+movie|"
+    r"(?:malayalam|tamil|telugu|hindi|kannada|english|hollywood|bollywood|mollywood|kollywood|tollywood|sandalwood|korean|indian|south)\s+(?:movies?|films?|releases?|cinema|songs?|trailers?|teasers?)|"
+    r"netflix|prime\s+video|amazon\s+prime|jiohotstar|hotstar|jiocinema|sonyliv|zee5|apple\s+tv|hulu|disney\+?|"
+    r"trailer\s+review|teaser\s+review|movie\s+review|first\s+look\s+poster|release\s+date"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CINEMA_RELEVANCE_RE = re.compile(
+    r"\b("
+    r"movie|film|cinema|ott|netflix|prime\s+video|amazon\s+prime|jiohotstar|hotstar|jiocinema|sonyliv|zee5|aha|sun\s*nxt|manoramamax|"
+    r"streaming|theatr(?:e|es)|release(?:d|s|ing)?|teaser|trailer|song|songs|soundtrack|ost|album|single|"
+    r"box\s+office|first\s+look|poster|director|actor|actress|cast|sequel|remake|biopic|series|season|web\s+series|"
+    r"apple\s+tv|hulu|disney|hbo|max|mubi|peacock|paramount|lionsgate|bollywood|mollywood|kollywood|tollywood|sandalwood|hollywood|k-?drama|anime"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BAD_POSTER_MARKERS = ("nopicture", "no-image", "no_image", "placeholder", "default_avatar", "missing_poster")
+
+
+def _norm_cmp(text: str) -> str:
+    s = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
+    s = re.sub(r"^(?:the|a|an)\s+", "", s.strip())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _extract_year_hint(text: str) -> int | None:
+    m = re.search(r"\b(19\d{2}|20[0-3]\d)\b", text or "")
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _is_valid_poster_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    if not (u.startswith("https://") or u.startswith("http://")):
+        return False
+    return not any(bad in u for bad in _BAD_POSTER_MARKERS)
+
+
+def _is_verified_movie_match(query: str, headline: str, movie: dict | None) -> bool:
+    """Strictly verify title similarity + release year sanity before trusting any IMDb poster/data."""
+    if not movie or not query:
+        return False
+    movie_title = str(movie.get("title") or "").strip()
+    nq = _norm_cmp(query)
+    nm = _norm_cmp(movie_title)
+    if not nq or not nm or len(nq) < 2:
+        return False
+
+    # Title similarity gate (no fuzzy unrelated matches!)
+    if nq != nm:
+        q_tokens = [t for t in nq.split() if len(t) >= 2]
+        m_tokens = set(t for t in nm.split() if len(t) >= 2)
+        if not q_tokens or not m_tokens:
+            return False
+        matched = sum(1 for t in q_tokens if t in m_tokens)
+        overlap = matched / max(1, len(q_tokens))
+        if overlap < 0.85 or len(nm) > len(nq) + 12:
+            return False
+        # Avoid matching a 1-word query against a totally different multi-word title
+        if len(q_tokens) == 1 and len(m_tokens) > 2:
+            return False
+
+    # Year sanity gate: prevent old 1980s/2010s movie posters attaching to 2026/2027 news!
+    hint_year = _extract_year_hint(headline)
+    raw_my = str(movie.get("year") or "").strip()
+    my_match = re.search(r"(\d{4})", raw_my)
+    if my_match:
+        movie_year = int(my_match.group(1))
+        cur_year = datetime.date.today().year
+        if hint_year is not None:
+            if abs(movie_year - hint_year) > 1:
+                return False
+        else:
+            if movie_year < cur_year - 2:
+                return False
+    return True
+
+
+def _is_clean_movie_candidate(cand: str) -> bool:
+    c = (cand or "").strip(" :,-–—|'")
+    if len(c) < 2 or len(c) > 44:
+        return False
+    if re.fullmatch(r"[\d\s\W]+", c):
+        return False
+    if "'s " in c.lower() or "’s " in c.lower():
+        return False
+    if _GENERIC_QUERY_RE.search(c):
+        return False
+    return len(c.split()) <= 6
+
+
 def _extract_movie_query(headline: str) -> str:
     clean = _strip_source_suffix(unescape(headline))
-    # Prefer single/double quoted movie titles (very common in OTT news!)
+    # 1. Prefer explicitly quoted movie titles (highest accuracy in cinema/OTT headlines!)
     q_match = re.search(r"['\u2018\u2019\u201c\u201d\"]([A-Za-z0-9][A-Za-z0-9 :&'\-]{1,42})['\u2018\u2019\u201c\u201d\"]", clean)
     if q_match:
         cand = q_match.group(1).strip(" :-–—")
-        if len(cand) >= 2:
+        if _is_clean_movie_candidate(cand):
             return cand
-    # Otherwise remove "OTT release date..." tails and generic prefixes
+    # 2. Only extract unquoted titles when the headline uses clear structured patterns
     cand = re.sub(
-        r"^(?:confirmed|official|breaking|new|watch|check out|here is when|when and where to watch)[:\s\-]+",
+        r"^(?:confirmed|official|breaking|exclusive|watch|review|update)[:\s\-]+",
         "",
         clean,
         flags=re.IGNORECASE,
     )
     cand = _NOISE_TAIL.sub("", cand)
-    cand = re.sub(r"\s+(?:ott|movie|film|series|web series|season \d+).*$", "", cand, flags=re.IGNORECASE)
+    cand = re.sub(r"\s+(?:ott|movie|film|series|web series|season \d+|teaser|trailer|song|album).*$", "", cand, flags=re.IGNORECASE)
     cand = cand.strip(" :,-–—|'")
-    if 2 <= len(cand) <= 45 and len(cand.split()) <= 7:
+    if _is_clean_movie_candidate(cand) and len(cand.split()) <= 5:
         return cand
     return ""
 
@@ -388,6 +487,8 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
             if not raw_title or not link:
                 continue
             headline = _strip_source_suffix(unescape(raw_title))
+            if not _CINEMA_RELEVANCE_RE.search(headline):
+                continue
             platform = _detect_platforms(headline)
             release_date = _extract_release_date(headline)
             movie_query = _extract_movie_query(headline)
@@ -567,18 +668,26 @@ async def fetch_live_release_updates(limit: int = 24) -> list[dict]:
 
 async def _enrich_with_imdb(item: dict) -> dict:
     enriched = dict(item)
+    # Validate any pre-existing poster (e.g. TMDB) before keeping it
+    if enriched.get("poster") and not _is_valid_poster_url(str(enriched.get("poster"))):
+        enriched["poster"] = ""
+    headline = str(enriched.get("headline") or "")
+    is_tmdb = str(enriched.get("url") or "").startswith("https://www.themoviedb.org/")
     query = (enriched.get("movie_query") or "").strip()
-    if query:
+    if query and not is_tmdb:
+        hint_year = _extract_year_hint(headline)
+        search_q = f"{query} {hint_year}" if (hint_year and str(hint_year) not in query) else query
         try:
-            movie = await lookup_movie(query)
+            movie = await lookup_movie(search_q)
         except Exception:
             movie = None
-        if movie:
+        if movie and _is_verified_movie_match(query, headline, movie):
             enriched["title"] = str(movie.get("title") or enriched["title"])
             if movie.get("year") and str(movie.get("year")) != "N/A":
                 enriched["year"] = str(movie.get("year"))
-            if movie.get("poster") and not enriched.get("poster"):
-                enriched["poster"] = str(movie.get("poster"))
+            cand_poster = str(movie.get("poster") or "")
+            if _is_valid_poster_url(cand_poster) and not enriched.get("poster"):
+                enriched["poster"] = cand_poster
             if movie.get("rating"):
                 enriched["rating"] = movie.get("rating")
             if movie.get("imdb_id"):
@@ -590,7 +699,7 @@ async def _enrich_with_imdb(item: dict) -> dict:
             raw_omdb_lang = str(movie.get("language") or "")
             raw_omdb_country = str(movie.get("country") or "")
             l_str, og_l, c_flag = _infer_meta_lang_and_country(
-                f"{enriched.get('headline') or ''} {enriched.get('overview') or ''}",
+                f"{headline} {enriched.get('overview') or ''}",
                 platform=str(enriched.get("platform") or ""),
                 raw_languages=raw_omdb_lang or str(enriched.get("languages") if enriched.get("languages") != "TBA" else ""),
                 raw_country=raw_omdb_country,
@@ -602,6 +711,11 @@ async def _enrich_with_imdb(item: dict) -> dict:
                 enriched["og_language"] = og_l
             if c_flag and (enriched.get("country_flag") in ("", "🌐 International") or raw_omdb_country):
                 enriched["country_flag"] = c_flag
+        else:
+            # Strict accuracy: never attach an unverified/wrong movie poster!
+            enriched["poster"] = ""
+            enriched["imdb_id"] = ""
+            enriched["rating"] = None
     if not enriched.get("country_flag"):
         l_str, og_l, c_flag = _infer_meta_lang_and_country(
             f"{enriched.get('headline') or ''} {enriched.get('overview') or ''}",
@@ -726,10 +840,13 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
     if mode in ("imdb", "lb"):
         status = await message.answer(f"<i>{fmt('Loading movie card...')}</i>")
         movie = None
-        try:
-            movie = await lookup_movie(f"{title} {year}".strip())
-        except Exception:
-            movie = None
+        if _is_clean_movie_candidate(title):
+            try:
+                cand_m = await lookup_movie(f"{title} {year}".strip())
+                if cand_m and _is_verified_movie_match(title, f"{title} {year} {overview}", cand_m):
+                    movie = cand_m
+            except Exception:
+                movie = None
         if not movie:
             movie = {
                 "title": title,
@@ -742,7 +859,7 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
                 "plot": overview or f"Platform: {platform} · Release Date: {rel_date}",
                 "imdb_id": imdb_id,
                 "lb_url": lb_url,
-                "poster": poster or None,
+                "poster": poster if _is_valid_poster_url(poster) else None,
                 "source": "IMDb + Letterboxd",
             }
         from handlers.admin import _send_movie_result
