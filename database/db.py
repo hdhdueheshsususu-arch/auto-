@@ -25,6 +25,8 @@ _nextwatch_col: Any = None
 _protected_col: Any = None
 _settings_col: Any = None
 _posted_updates_col: Any = None
+_verification_history_col: Any = None
+_released_registry_col: Any = None
 
 _FALLBACK_COLLECTIONS = ("users", "user", "members", "col", "subscribers")
 _ID_FIELDS = ("user_id", "id", "tg_id", "telegram_id", "chat_id", "_id")
@@ -72,7 +74,7 @@ async def _pick_users_collection(db) -> Any:
 
 
 async def init_mongo() -> bool:
-    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col, _settings_col, _posted_updates_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col, _settings_col, _posted_updates_col, _verification_history_col, _released_registry_col
     if not MONGO_URI:
         logger.info("MONGO_URI not set — using local SQLite only.")
         return False
@@ -130,6 +132,8 @@ async def init_mongo() -> bool:
         _protected_col = None
         _settings_col = None
         _posted_updates_col = None
+        _verification_history_col = None
+        _released_registry_col = None
         return False
 
     try:
@@ -174,6 +178,8 @@ async def init_mongo() -> bool:
         _protected_col = db["protected_messages"]
         _settings_col = db["bot_settings"]
         _posted_updates_col = db["posted_updates"]
+        _verification_history_col = db["verification_history"]
+        _released_registry_col = db["released_registry"]
         try:
             est_count = await col.estimated_document_count()
         except Exception:
@@ -211,6 +217,8 @@ async def init_mongo() -> bool:
         _protected_col = None
         _settings_col = None
         _posted_updates_col = None
+        _verification_history_col = None
+        _released_registry_col = None
         return False
 
 
@@ -404,7 +412,7 @@ async def get_mongo_user_ids() -> set[int]:
 
 
 async def close_mongo() -> None:
-    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col, _settings_col, _posted_updates_col
+    global _client, _db, _users_col, _groups_col, _watchlists_col, _nextwatch_col, _protected_col, _settings_col, _posted_updates_col, _verification_history_col, _released_registry_col
     if _client is not None:
         try:
             _client.close()
@@ -419,6 +427,8 @@ async def close_mongo() -> None:
     _protected_col = None
     _settings_col = None
     _posted_updates_col = None
+    _verification_history_col = None
+    _released_registry_col = None
 
 
 async def _ensure_columns(db: aiosqlite.Connection, table: str, columns: dict[str, str]) -> None:
@@ -660,6 +670,41 @@ async def init_db() -> None:
         )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_posted_updates_at ON posted_updates(posted_at)"
+        )
+        # Verification audit trail & held-update log (purely additive — never alters existing data)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS verification_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                update_key TEXT,
+                title TEXT,
+                category TEXT,
+                decision TEXT,
+                reason TEXT,
+                source_name TEXT DEFAULT '',
+                url TEXT DEFAULT '',
+                release_date TEXT DEFAULT '',
+                lifecycle_status TEXT DEFAULT '',
+                checked_at INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_verification_history_at ON verification_history(checked_at)"
+        )
+        # Permanent registry of already-released / cancelled / shelved / completed items per domain
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS released_registry (
+                entity_key TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                title TEXT DEFAULT '',
+                status TEXT NOT NULL,
+                evidence_url TEXT DEFAULT '',
+                recorded_at INTEGER NOT NULL,
+                PRIMARY KEY (entity_key, domain)
+            )
+            """
         )
         await db.commit()
 
@@ -1622,3 +1667,150 @@ async def get_recent_posted_updates(limit: int = 12, since_ts: int = 0) -> list[
                 (max(1, min(100, int(limit))),),
             )
         return [dict(r) for r in await cur.fetchall()]
+
+
+async def record_verification_event(
+    update_key: str,
+    title: str,
+    category: str,
+    decision: str,
+    reason: str,
+    source_name: str = "",
+    url: str = "",
+    release_date: str = "",
+    lifecycle_status: str = "",
+) -> None:
+    """Persist audit trail for posted, held, and rejected updates."""
+    now = int(time.time())
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute(
+                "INSERT INTO verification_history "
+                "(update_key, title, category, decision, reason, source_name, url, release_date, lifecycle_status, checked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(update_key or "")[:120],
+                    str(title or "")[:200],
+                    str(category or "")[:40],
+                    str(decision or "")[:40],
+                    str(reason or "")[:120],
+                    str(source_name or "")[:100],
+                    str(url or "")[:500],
+                    str(release_date or "")[:80],
+                    str(lifecycle_status or "")[:40],
+                    now,
+                ),
+            )
+            # Keep audit table compact (latest 3000 rows)
+            await db.execute(
+                "DELETE FROM verification_history WHERE id NOT IN ("
+                "SELECT id FROM verification_history ORDER BY checked_at DESC LIMIT 3000)"
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.debug("verification_history sqlite skip: %s", exc)
+    if _verification_history_col is not None:
+        try:
+            await _verification_history_col.insert_one(
+                {
+                    "update_key": str(update_key or "")[:120],
+                    "title": str(title or "")[:200],
+                    "category": str(category or "")[:40],
+                    "decision": str(decision or "")[:40],
+                    "reason": str(reason or "")[:120],
+                    "source_name": str(source_name or "")[:100],
+                    "url": str(url or "")[:500],
+                    "release_date": str(release_date or "")[:80],
+                    "lifecycle_status": str(lifecycle_status or "")[:40],
+                    "checked_at": now,
+                }
+            )
+        except Exception as exc:
+            logger.debug("verification_history mongo skip: %s", exc)
+
+
+async def mark_entity_released(
+    entity_key: str,
+    domain: str,
+    title: str = "",
+    status: str = "RELEASED",
+    evidence_url: str = "",
+) -> None:
+    """Remember permanently that an entity is already released/completed/cancelled in a domain."""
+    ek = str(entity_key or "").strip().lower()[:120]
+    dom = str(domain or "").strip().lower()[:40]
+    if not ek or not dom:
+        return
+    now = int(time.time())
+    st = str(status or "RELEASED").strip().upper()[:32]
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute(
+                "INSERT INTO released_registry (entity_key, domain, title, status, evidence_url, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(entity_key, domain) DO UPDATE SET "
+                "status=excluded.status, evidence_url=excluded.evidence_url, recorded_at=excluded.recorded_at",
+                (ek, dom, str(title or "")[:200], st, str(evidence_url or "")[:500], now),
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.debug("released_registry sqlite skip: %s", exc)
+    if _released_registry_col is not None:
+        try:
+            await _released_registry_col.update_one(
+                {"entity_key": ek, "domain": dom},
+                {
+                    "$set": {
+                        "entity_key": ek,
+                        "domain": dom,
+                        "title": str(title or "")[:200],
+                        "status": st,
+                        "evidence_url": str(evidence_url or "")[:500],
+                        "recorded_at": now,
+                    }
+                },
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("released_registry mongo skip: %s", exc)
+
+
+async def is_entity_released(entity_key: str, domain: str) -> str:
+    """Return stored terminal status ('RELEASED'/'CANCELLED'/etc.) if known, else ''."""
+    ek = str(entity_key or "").strip().lower()[:120]
+    dom = str(domain or "").strip().lower()[:40]
+    if not ek or not dom:
+        return ""
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            cur = await db.execute(
+                "SELECT status FROM released_registry WHERE entity_key=? AND domain=?",
+                (ek, dom),
+            )
+            row = await cur.fetchone()
+            if row and row[0]:
+                return str(row[0])
+    except Exception:
+        pass
+    if _released_registry_col is not None:
+        try:
+            doc = await _released_registry_col.find_one({"entity_key": ek, "domain": dom})
+            if doc and doc.get("status"):
+                return str(doc["status"])
+        except Exception:
+            pass
+    return ""
+
+
+async def get_held_updates(limit: int = 25) -> list[dict]:
+    """Return recently held updates (failed/conflicting verification) for inspection."""
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM verification_history WHERE decision='held' ORDER BY checked_at DESC LIMIT ?",
+                (max(1, min(100, int(limit))),),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+    except Exception:
+        return []
