@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import hashlib
+import io
 import logging
 import re
 import time
@@ -11,7 +12,7 @@ from urllib.parse import quote
 import aiohttp
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import (
     AUTO_POST_ENABLED,
@@ -46,7 +47,7 @@ _HEADERS = {
 RSS_FEEDS: list[tuple[str, str]] = [
     (
         "ott",
-        "https://news.google.com/rss/search?q=upcoming+OTT+release+date+OR+pending+OTT+release+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+Sun+NXT+OR+ManoramaMAX&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=official+OTT+release+OR+upcoming+OTT+release+date+Netflix+OR+Prime+Video+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+Sun+NXT+OR+ManoramaMAX&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "ott",
@@ -58,11 +59,11 @@ RSS_FEEDS: list[tuple[str, str]] = [
     ),
     (
         "postponed",
-        "https://news.google.com/rss/search?q=movie+OR+OTT+release+postponed+OR+delayed+OR+rescheduled+OR+pushed+back+OR+new+release+date+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=movie+release+postponed+OR+delayed+OR+rescheduled+OR+pushed+back+OR+new+release+date+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "pending",
-        "https://news.google.com/rss/search?q=movie+OTT+release+pending+OR+awaited+OR+awaiting+date+OR+yet+to+release+OR+delayed+OTT+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=movie+release+pending+OR+yet+to+release+OR+unreleased+OR+no+release+date+OR+censor+pending+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada+OR+Hollywood&hl=en-IN&gl=IN&ceid=IN:en",
     ),
     (
         "teaser",
@@ -80,6 +81,18 @@ RSS_FEEDS: list[tuple[str, str]] = [
         "rumour",
         "https://news.google.com/rss/search?q=upcoming+movie+OR+OTT+release+rumour+OR+rumor+OR+buzz+OR+reportedly+OR+tentative+OR+in+talks&hl=en-IN&gl=IN&ceid=IN:en",
     ),
+    (
+        "director",
+        "https://news.google.com/rss/search?q=director+next+movie+OR+next+film+teams+up+with+Malayalam+OR+Tamil+OR+Hindi+OR+Telugu+OR+Kannada&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "director",
+        "https://news.google.com/rss/search?q=director+next+movie+OR+next+film+starring+OR+teams+up+with+Hollywood+OR+Korean+OR+upcoming&hl=en-US&gl=US&ceid=US:en",
+    ),
+    (
+        "director",
+        "https://news.google.com/rss/search?q=to+direct+next+film+OR+to+helm+next+movie+starring+OR+in+talks+with&hl=en-US&gl=US&ceid=US:en",
+    ),
 ]
 
 _RUMOUR_PATTERNS = re.compile(
@@ -93,9 +106,46 @@ _POSTPONED_RE = re.compile(
 )
 
 _PENDING_RE = re.compile(
-    r"\b(pending|await(?:ed|ing)|long[-\s]?awaited|long[-\s]?delayed|yet\s+to\s+(?:release|stream|arrive|hit)|no\s+release\s+date|(?:ott|release)\s+date\s+(?:tba|awaited|pending|not\s+announced)|digital\s+rights|streaming\s+rights|censor\s+cleared|cleared\s+censor|finally\s+(?:releasing|hitting|coming)|overdue|shelved.*reviv\w*|still\s+waiting)\b",
+    r"\b(pending\s+release|release\s+(?:is\s+)?pending|still\s+pending|yet\s+to\s+release|yet\s+to\s+hit\s+theatr(?:e|es)|no\s+release\s+date|release\s+date\s+(?:tba|not\s+announced|awaited|pending|still\s+awaited)|long[-\s]?delayed|unreleased|shelved|stuck\s+in\s+(?:post[-\s]?production|censor|limbo)|overdue\s+release|awaiting\s+(?:theatrical\s+)?release|censor\s+pending)\b",
     re.IGNORECASE,
 )
+
+_OTT_CONFIRMED_RE = re.compile(
+    r"\b(official\s+ott|ott\s+(?:release|premiere|debut|date|streaming)\b|streaming\s+from|streaming\s+on|streams?\s+on|premieres?\s+on|digital\s+(?:release|premiere|debut)|to\s+stream\s+on|coming\s+to\s+(?:netflix|prime|hotstar|jiohotstar|sonyliv|zee5|aha|sun\s*nxt|manoramamax|apple\s*tv|hulu|max|disney)|hits\s+(?:netflix|prime|hotstar|jiohotstar|sonyliv|zee5|aha))\b",
+    re.IGNORECASE,
+)
+
+
+def _has_confirmed_date(rel_date: str) -> bool:
+    s = (rel_date or "").strip().lower()
+    if not s:
+        return False
+    return not any(tok in s for tok in ("tba", "pending", "unknown", "awaited"))
+
+
+def _resolve_update_status(
+    item: dict,
+    text: str,
+    cat: str,
+    platform: str = "",
+    rel_date: str = "",
+) -> tuple[bool, bool, bool, bool]:
+    """Return (is_ott, is_rumour, is_postponed, is_pending) with strict rule:
+    OTT releases (upcoming or announced) are NEVER marked PENDING."""
+    has_ott_plat = bool(_detect_platforms(platform or "")) or (platform or "").strip().upper() == "OTT"
+    is_ott = (cat == "ott") or has_ott_plat or bool(_OTT_CONFIRMED_RE.search(text or ""))
+    is_rumour = bool(item.get("is_rumour")) or _is_rumour_text(text, cat)
+    is_postponed = bool(item.get("is_postponed")) or (cat == "postponed") or bool(_POSTPONED_RE.search(text or ""))
+    has_date = _has_confirmed_date(rel_date or str(item.get("release_date") or ""))
+    if is_ott:
+        # Strict rule: Official/Upcoming/Released OTT must NEVER show as PENDING!
+        is_pending = False
+    elif has_date:
+        # Has an actual release date -> CONFIRMED / POSTPONED / RUMOUR, not PENDING
+        is_pending = False
+    else:
+        is_pending = bool(item.get("is_pending")) or (cat == "pending") or bool(_PENDING_RE.search(text or ""))
+    return is_ott, is_rumour, is_postponed, is_pending
 
 _HARD_RELEASED_RE = re.compile(
     r"\b("
@@ -559,6 +609,474 @@ def _make_update_key(category: str, unique_str: str) -> str:
     return hashlib.sha1(f"{category}:{norm}".encode("utf-8")).hexdigest()[:24]
 
 
+_DIRECTOR_SIGNAL_RE = re.compile(
+    r"\b(director|filmmaker|directorial|to\s+direct|to\s+helm|directing|teams?\s+up\s+with|joins?\s+hands\s+with|reunites?\s+with|collaborat(?:es?|ing)\s+with|ropes?\s+in|next\s+(?:movie|film|project|venture))\b",
+    re.IGNORECASE,
+)
+
+_HONORIFIC_PREFIX_RE = re.compile(
+    r"^(?:(?:ace|hit|star|veteran|renowned|acclaimed|oscar[-\s]winning|national\s+award[-\s]winning|sensational|mollywood|kollywood|tollywood|bollywood|hollywood|sandalwood|korean|japanese|malayalam|tamil|telugu|hindi|kannada|indian|south|young|senior|legendary|noted|popular|director|filmmaker|actor|actress|superstar|megastar|thalapathy|thala|ulaganayagan|power\s+star|icon\s+star|rebel\s+star|stylish\s+star|universal\s+star|natural\s+star|rocking\s+star|mega\s+power\s+star|young\s+tiger|complete\s+actor|action\s+hero|golden\s+star|real\s+star|makkal\s+selvan|lady\s+superstar|global\s+star|pan[-\s]india\s+star)\s+)+",
+    re.IGNORECASE,
+)
+
+_PERSON_STOPWORDS = {
+    "movie", "movies", "film", "films", "cinema", "next", "upcoming", "project", "venture",
+    "release", "releases", "date", "ott", "netflix", "prime", "video", "hotstar", "jiohotstar",
+    "jiocinema", "sonyliv", "zee5", "aha", "disney", "apple", "hbo", "max", "hulu",
+    "trailer", "teaser", "song", "songs", "album", "ost", "poster", "first", "look",
+    "update", "updates", "report", "reports", "sources", "makers", "team", "fans",
+    "official", "confirmed", "breaking", "exclusive", "rumour", "rumor", "buzz", "news",
+    "new", "big", "major", "huge", "mass", "pan", "india", "indian", "worldwide", "global",
+    "malayalam", "tamil", "telugu", "hindi", "kannada", "english", "korean", "japanese",
+    "hollywood", "bollywood", "mollywood", "kollywood", "tollywood", "sandalwood",
+    "box", "office", "actor", "actress", "director", "filmmaker", "writer", "producer",
+    "music", "composer", "superstar", "megastar", "hero", "heroine", "star", "stars", "cast",
+    "untitled", "titled", "part", "sequel", "remake", "biopic", "action", "thriller",
+    "drama", "comedy", "horror", "anime", "series", "season", "web", "show", "studio",
+    "studios", "pictures", "productions", "entertainment", "directorial", "theatres", "theaters",
+    "summer", "winter", "spring", "fall", "diwali", "onam", "eid", "pongal", "christmas",
+    "january", "february", "march", "april", "may", "june", "july", "august", "september",
+    "october", "november", "december", "watch", "read", "know", "here", "details", "all",
+    "this", "that", "after", "before", "with", "from", "into", "over", "under", "about",
+    "they", "their", "his", "her", "its", "who", "what", "when", "where", "why", "how",
+}
+
+_TRAILING_CONN_RE = re.compile(
+    r"\s+(?:to|in|on|at|for|with|from|and|or|of|as|by|is|are|was|will|may|might|has|have|next|untitled|titled|film|movie|project|directorial|sets?|begins?|starts?|wraps?|joins?|teams?|reunites?|ropes?|announces?|confirms?|eyes?|signs?|locks?|reportedly|allegedly).*$",
+    re.IGNORECASE,
+)
+
+_NAME_TOKEN = r"(?:(?:[A-Z]\.\s*){0,3}[A-Z][a-zA-Z\u2019'\-]+(?:\s+(?:[A-Z]\.|[A-Z][a-zA-Z\u2019'\-]+|Jr\.?)){0,3})"
+
+_BAD_PERSON_IMG_MARKERS = (
+    ".svg", "logo", "flag", "coat_of_arms", "icon", "placeholder",
+    "nopicture", "no-image", "no_image", "default_avatar", "missing", "emblem", "signature",
+)
+
+
+def _clean_person_name(raw: str) -> str:
+    s = unescape(raw or "").strip(" :,-–—|'\"“”‘’()[]")
+    if not s:
+        return ""
+    s = re.sub(r"[\u2019']s$", "", s).strip()
+    s = _HONORIFIC_PREFIX_RE.sub("", s).strip()
+    s = _TRAILING_CONN_RE.sub("", s).strip(" :,-–—|'\"“”‘’()[]")
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) < 3 or len(s) > 36:
+        return ""
+    if re.search(r"\d", s):
+        return ""
+    words = [w.strip(".") for w in s.split() if w.strip(".")]
+    if not words or len(words) > 4:
+        return ""
+    if any(w.lower() in _PERSON_STOPWORDS for w in words):
+        return ""
+    # Require proper capitalization on meaningful tokens (allow lowercase hyphenated tail like Joon-ho)
+    non_initial = [w for w in words if len(w) > 1]
+    if not non_initial:
+        return ""
+    if any(not w[0].isupper() for w in non_initial):
+        return ""
+    return s
+
+
+def _split_actor_names(raw: str) -> list[str]:
+    cleaned_raw = re.split(
+        r"\b(?:in|for|on|to\s+play|as|titled|called|which|after|before|reportedly|during|under|produced\s+by)\b|[:|\-–—]",
+        raw or "",
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    parts = re.split(r"\s*(?:,|\band\b|&)\s*", cleaned_raw)
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        nm = _clean_person_name(p)
+        if nm and nm.lower() not in seen:
+            seen.add(nm.lower())
+            out.append(nm)
+        if len(out) >= 2:
+            break
+    return out
+
+
+def _extract_director_actor_from_headline(headline: str) -> tuple[str, list[str]]:
+    """Extract (director_name, [actor_names]) conservatively from worldwide/Indian cinema headlines."""
+    clean = _strip_source_suffix(unescape(headline or "")).strip()
+    if not clean:
+        return "", []
+    # Remove bracketed noise or leading BREAKING/EXCLUSIVE tags
+    clean = re.sub(
+        r"^(?:confirmed|official|breaking|exclusive|update|rumou?r|watch|report)[:\s\-]+",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    director = ""
+    actors: list[str] = []
+
+    # 1. "<Actor> to star in / joins / cast in / in talks for <Director>'s next"
+    m = re.search(
+        rf"^(?P<actors>.{{3,52}}?)\s+(?:to\s+star\s+in|to\s+lead|joins?|cast\s+in|boards?|in\s+talks\s+(?:for|to\s+join)|confirmed\s+for|roped\s+in\s+for|signs?)\s+(?:(?:ace|hit|star|veteran|director|filmmaker)\s+)*(?P<dir>{_NAME_TOKEN})['\u2019]s\s+(?:next|upcoming)",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        director = _clean_person_name(m.group("dir"))
+        actors = _split_actor_names(m.group("actors"))
+        if director:
+            return director, [a for a in actors if a.lower() != director.lower()]
+
+    # 2. "<Director> to direct / to helm / directing <Actor>"
+    m = re.search(
+        rf"^(?:(?:ace|hit|star|veteran|oscar[-\s]winning|mollywood|kollywood|tollywood|bollywood|hollywood|korean|director|filmmaker)\s+)*(?P<dir>{_NAME_TOKEN})\s+(?:to\s+direct|to\s+helm|directing|helming)\s+(?P<actors>.{{3,64}})",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        director = _clean_person_name(m.group("dir"))
+        actors = _split_actor_names(m.group("actors"))
+        if director:
+            return director, [a for a in actors if a.lower() != director.lower()]
+
+    # 3. "<Director> teams up with / joins hands with / reunites with / collaborates with / ropes in / signs / locks <Actor>"
+    m = re.search(
+        rf"^(?:(?:ace|hit|star|veteran|oscar[-\s]winning|mollywood|kollywood|tollywood|bollywood|hollywood|korean|director|filmmaker)\s+)*(?P<dir>{_NAME_TOKEN})\s+(?:teams?\s+up\s+with|joins?\s+hands\s+with|reunites?\s+with|collaborat(?:es?|ing)\s+with|ropes?\s+in|signs?|locks?|in\s+talks\s+with|to\s+team\s+up\s+with|to\s+reunite\s+with|reportedly\s+teams?\s+up\s+with)\s+(?P<actors>.{{3,64}})",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        director = _clean_person_name(m.group("dir"))
+        actors = _split_actor_names(m.group("actors"))
+        if director:
+            return director, [a for a in actors if a.lower() != director.lower()]
+
+    # 4. "<Director>'s next (movie/film/project/venture) ... (with|starring|featuring) <Actor>"
+    m = re.search(
+        rf"(?:(?:ace|hit|star|veteran|oscar[-\s]winning|mollywood|kollywood|tollywood|bollywood|hollywood|korean|director|filmmaker)\s+)*(?P<dir>{_NAME_TOKEN})['\u2019]s\s+(?:next|upcoming)\s+(?:movie|film|project|venture|directorial|feature)(?:\s+[^,:;\-–—]{{0,32}}?)?\s+(?:with|starring|featuring|headlined\s+by)\s+(?P<actors>.{{3,64}})",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        director = _clean_person_name(m.group("dir"))
+        actors = _split_actor_names(m.group("actors"))
+        if director:
+            return director, [a for a in actors if a.lower() != director.lower()]
+
+    # 5. "<Director>'s next (movie/film/project/directorial) ..." (director only)
+    m = re.search(
+        rf"^(?:(?:ace|hit|star|veteran|oscar[-\s]winning|mollywood|kollywood|tollywood|bollywood|hollywood|korean|director|filmmaker)\s+)*(?P<dir>{_NAME_TOKEN})(?:['\u2019]s)?\s+(?:next|upcoming)\s+(?:movie|film|project|venture|directorial|feature)\b",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        director = _clean_person_name(m.group("dir"))
+        if director:
+            return director, []
+
+    # 6. Explicit "Director <Name> announces next film/movie"
+    m = re.search(
+        rf"\b(?:director|filmmaker)\s+(?P<dir>{_NAME_TOKEN})\s+(?:announces?|confirms?|reveals?|sets?|lines?\s+up)\s+(?:his|her|their|a)?\s*(?:next|upcoming|new)\s+(?:movie|film|project|directorial)\b",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        director = _clean_person_name(m.group("dir"))
+        if director:
+            return director, []
+
+    return "", []
+
+
+def _norm_person_cmp(name: str) -> str:
+    s = re.sub(r"[\.\u2019'\-]", " ", (name or "").lower())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _is_verified_person_name_match(query: str, found: str) -> bool:
+    nq = _norm_person_cmp(query)
+    nf = _norm_person_cmp(found)
+    if not nq or not nf:
+        return False
+    if nq == nf:
+        return True
+    # Remove single-letter initials for comparison (e.g. "S S Rajamouli" vs "SS Rajamouli")
+    if nq.replace(" ", "") == nf.replace(" ", ""):
+        return True
+    q_toks = [t for t in nq.split() if len(t) >= 2]
+    f_toks = set(t for t in nf.split() if len(t) >= 2)
+    if not q_toks or not f_toks:
+        return False
+    matched = sum(1 for t in q_toks if t in f_toks)
+    if len(q_toks) == 1:
+        # Strict accuracy: never confuse single-word names (e.g. Vijay vs Vijay Sethupathi)
+        return nq == nf
+    return (matched / len(q_toks)) >= 0.85 and len(nf) <= len(nq) + 12
+
+
+def _is_valid_person_photo_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    if not (u.startswith("https://") or u.startswith("http://")):
+        return False
+    return not any(bad in u for bad in _BAD_PERSON_IMG_MARKERS)
+
+
+async def _lookup_verified_person_photo(
+    session: aiohttp.ClientSession,
+    name: str,
+    role: str = "director",
+) -> tuple[str, str]:
+    """Return (verified_exact_name, photo_url) using TMDB Person API + Wikipedia REST API."""
+    clean_name = _clean_person_name(name)
+    if not clean_name:
+        return "", ""
+
+    role_kw = (
+        re.compile(r"\b(director|filmmaker|screenwriter|writer|producer|film|cinema|movie|movies|hollywood|bollywood|mollywood|kollywood|tollywood|sandalwood|television)\b", re.I)
+        if role == "director"
+        else re.compile(r"\b(actor|actress|film|cinema|movie|movies|star|hollywood|bollywood|mollywood|kollywood|tollywood|sandalwood|television|performer)\b", re.I)
+    )
+    wiki_headers = {
+        "User-Agent": f"{BRAND_NAME}MovieBot/1.0 (https://t.me/{(BOT_USERNAME or 'multivoxbot').lstrip('@')})",
+        "Accept": "application/json",
+    }
+
+    # 1. TMDB Person Search (highest accuracy when TMDB_API_KEY is configured)
+    if TMDB_API_KEY:
+        try:
+            url = f"https://api.themoviedb.org/3/search/person?api_key={TMDB_API_KEY}&query={quote(clean_name)}&include_adult=false"
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    results = data.get("results") or []
+                    preferred_depts = {"Directing", "Writing", "Production"} if role == "director" else {"Acting"}
+                    best_exact: tuple[str, str] | None = None
+                    fallback_exact: tuple[str, str] | None = None
+                    for p in results[:6]:
+                        cand_name = str(p.get("name") or "").strip()
+                        profile = str(p.get("profile_path") or "").strip()
+                        if not profile or not _is_verified_person_name_match(clean_name, cand_name):
+                            continue
+                        p_url = f"https://image.tmdb.org/t/p/w500{profile}"
+                        if not _is_valid_person_photo_url(p_url):
+                            continue
+                        dept = str(p.get("known_for_department") or "")
+                        if dept in preferred_depts:
+                            best_exact = (cand_name, p_url)
+                            break
+                        if not fallback_exact and (p.get("known_for") or []):
+                            fallback_exact = (cand_name, p_url)
+                    if best_exact:
+                        return best_exact
+                    if fallback_exact:
+                        return fallback_exact
+        except Exception as exc:
+            logger.debug("TMDB person lookup skip (%s): %s", clean_name, exc)
+
+    # 2. Wikipedia REST Summary (free, no API key needed!)
+    async def _check_wiki_title(title_candidate: str) -> tuple[str, str]:
+        try:
+            s_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(title_candidate.replace(' ', '_'))}"
+            async with session.get(s_url, headers=wiki_headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status != 200:
+                    return "", ""
+                data = await resp.json()
+            if str(data.get("type") or "") != "standard":
+                return "", ""
+            page_title = str(data.get("title") or "").strip()
+            # Strip disambiguation suffix like "Vijay (actor)" for name matching
+            bare_title = re.sub(r"\s*\([^)]+\)\s*$", "", page_title).strip()
+            if not _is_verified_person_name_match(clean_name, bare_title):
+                return "", ""
+            desc = f"{data.get('description') or ''} {data.get('extract') or ''}"
+            if not role_kw.search(desc):
+                return "", ""
+            img_url = str(
+                (data.get("originalimage") or {}).get("source")
+                or (data.get("thumbnail") or {}).get("source")
+                or ""
+            ).strip()
+            if img_url and _is_valid_person_photo_url(img_url):
+                return bare_title, img_url
+            # Even if photo missing, don't override with wrong person
+            return "", ""
+        except Exception:
+            return "", ""
+
+    hit_name, hit_url = await _check_wiki_title(clean_name)
+    if hit_url:
+        return hit_name, hit_url
+
+    # 3. Wikipedia Search API (handles initials / disambiguation like "Vijay actor" or "Atlee director")
+    try:
+        q_str = f"{clean_name} film {role}"
+        search_url = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={quote(q_str)}&srlimit=3&format=json"
+        async with session.get(search_url, headers=wiki_headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                for row in ((data.get("query") or {}).get("search") or [])[:3]:
+                    cand_title = str(row.get("title") or "").strip()
+                    if not cand_title:
+                        continue
+                    hit_name, hit_url = await _check_wiki_title(cand_title)
+                    if hit_url:
+                        return hit_name, hit_url
+    except Exception as exc:
+        logger.debug("Wiki person search skip (%s): %s", clean_name, exc)
+
+    return "", ""
+
+
+async def _fetch_tmdb_credits(session: aiohttp.ClientSession, tmdb_id: int) -> tuple[str, list[str]]:
+    if not TMDB_API_KEY:
+        return "", []
+    url = f"https://api.themoviedb.org/3/movie/{tmdb_id}/credits?api_key={TMDB_API_KEY}"
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status != 200:
+                return "", []
+            data = await resp.json()
+    except Exception:
+        return "", []
+    director = ""
+    for c in (data.get("crew") or []):
+        if str(c.get("job") or "") == "Director":
+            director = str(c.get("name") or "").strip()
+            break
+    cast_names: list[str] = []
+    for a in (data.get("cast") or [])[:2]:
+        nm = str(a.get("name") or "").strip()
+        if nm:
+            cast_names.append(nm)
+    return director, cast_names
+
+
+def _card_font(size: int, bold: bool = False):
+    from PIL import ImageFont
+    candidates = (
+        [
+            "assets/font_bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "arialbd.ttf",
+        ]
+        if bold
+        else [
+            "assets/font_regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "arial.ttf",
+        ]
+    )
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _build_director_actor_card(entries: list[tuple[str, str, bytes]]) -> bytes | None:
+    """Create a crisp 1080x720 side-by-side portrait card for Director + Actor(s) / Movie."""
+    if len(entries) < 2:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageOps
+
+        panels = entries[:3]
+        n = len(panels)
+        width, height = 1080, 720
+        canvas = Image.new("RGB", (width, height), (13, 17, 23))
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        div_w = 4
+        total_div = div_w * (n - 1)
+        panel_w = (width - total_div) // n
+
+        x = 0
+        seams: list[int] = []
+        for idx, (role_lbl, person_name, raw_bytes) in enumerate(panels):
+            pw = panel_w if idx < n - 1 else (width - x)
+            img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            # Focus near top-third so portraits never crop heads
+            fitted = ImageOps.fit(img, (pw, height), method=Image.Resampling.LANCZOS, centering=(0.5, 0.22))
+            canvas.paste(fitted, (x, 0))
+
+            # Subtle dark gradient at bottom for sharp white name readability
+            grad_h = 200
+            for gy in range(grad_h):
+                alpha = int(225 * ((gy / grad_h) ** 1.45))
+                draw.rectangle([x, height - grad_h + gy, x + pw, height - grad_h + gy + 1], fill=(10, 12, 18, alpha))
+
+            # Role label + auto-fitted person name
+            role_font = _card_font(20 if n == 2 else 17, bold=True)
+            name_size = 34 if n == 2 else 25
+            clean_lbl = (person_name or "").strip()
+            name_font = _card_font(name_size, bold=True)
+            max_tw = pw - 44
+            while name_size > 18:
+                bbox = draw.textbbox((0, 0), clean_lbl, font=name_font)
+                if (bbox[2] - bbox[0]) <= max_tw:
+                    break
+                name_size -= 2
+                name_font = _card_font(name_size, bold=True)
+
+            pad_x = x + 22
+            draw.text((pad_x, height - 98), role_lbl.upper(), font=role_font, fill=(245, 211, 122, 255))
+            draw.text((pad_x, height - 68), clean_lbl, font=name_font, fill=(255, 255, 255, 255))
+
+            x += pw
+            if idx < n - 1:
+                seams.append(x + div_w // 2)
+                draw.rectangle([x, 0, x + div_w, height], fill=(229, 193, 88, 255))
+                x += div_w
+
+        # Sleek circular collaboration emblem on the seam between Director & Actor
+        badge_font = _card_font(28, bold=True)
+        for sx in seams[:1]:
+            cy = height // 2
+            r = 26
+            draw.ellipse([sx - r, cy - r, sx + r, cy + r], fill=(13, 17, 23, 240), outline=(229, 193, 88, 255), width=3)
+            bb = draw.textbbox((0, 0), "×", font=badge_font)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            draw.text((sx - tw // 2, cy - th // 2 - 4), "×", font=badge_font, fill=(245, 211, 122, 255))
+
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+    except Exception as exc:
+        logger.debug("Director/actor card build skip: %s", exc)
+        return None
+
+
+async def _download_image_bytes(session: aiohttp.ClientSession, url: str) -> bytes | None:
+    if not url or not url.startswith("http"):
+        return None
+    headers = {
+        "User-Agent": f"{BRAND_NAME}MovieBot/1.0 (https://t.me/{(BOT_USERNAME or 'multivoxbot').lstrip('@')})",
+    }
+    try:
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            if resp.status != 200:
+                return None
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "svg" in ctype or (ctype and "image" not in ctype):
+                return None
+            data = await resp.read()
+            if len(data) < 2048 or len(data) > 8 * 1024 * 1024:
+                return None
+            return data
+    except Exception:
+        return None
+
+
 async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int = 12) -> list[dict]:
     items: list[dict] = []
     seen_local: set[str] = set()
@@ -591,31 +1109,48 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
             release_date = _extract_release_date(headline)
             if _is_already_released(headline, release_date):
                 continue
+            dir_name, act_names = _extract_director_actor_from_headline(headline)
+            is_dir_update = category == "director" or (bool(dir_name) and bool(_DIRECTOR_SIGNAL_RE.search(headline)))
             movie_query = _extract_movie_query(headline)
-            key = _make_update_key(category, movie_query or headline[:80])
+            key_seed = (
+                f"{dir_name}|{'|'.join(act_names)}|{movie_query}"
+                if (is_dir_update and dir_name)
+                else (movie_query or headline[:80])
+            )
+            key = _make_update_key(category, key_seed)
             if key in seen_local:
                 continue
             seen_local.add(key)
+            is_ott_item = (category == "ott") or bool(platform) or bool(_OTT_CONFIRMED_RE.search(headline))
             is_rumour = _is_rumour_text(headline, category)
             is_postponed = category == "postponed" or bool(_POSTPONED_RE.search(headline))
-            is_pending = category == "pending" or bool(_PENDING_RE.search(headline))
+            # Strict rule: OTT releases or items with an actual release date are NEVER marked PENDING!
+            is_pending = (
+                False
+                if (is_ott_item or _has_confirmed_date(release_date))
+                else (category == "pending" or bool(_PENDING_RE.search(headline)))
+            )
             resolved_cat = (
-                "rumour"
+                "director"
+                if is_dir_update and dir_name
+                else "rumour"
                 if category == "rumour"
                 else "postponed"
                 if is_postponed
-                else "pending"
-                if (category == "pending" or (is_pending and not platform and category != "ott"))
                 else "ott"
-                if (category == "ott" or platform)
+                if is_ott_item
+                else "pending"
+                if is_pending
                 else category if category in ("teaser", "trailer", "song", "upcoming") else "upcoming"
             )
             default_plat = (
-                "Postponed / New Date"
+                "Director Next Movie"
+                if resolved_cat == "director"
+                else "Postponed / New Date"
                 if resolved_cat == "postponed"
-                else "Pending / Awaited"
+                else "Pending / Unreleased"
                 if resolved_cat == "pending"
-                else "OTT"
+                else "Official OTT"
                 if resolved_cat == "ott"
                 else "Official Teaser"
                 if resolved_cat == "teaser"
@@ -627,7 +1162,22 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 if resolved_cat == "rumour"
                 else "Theatres / TBA"
             )
+            display_title = movie_query or headline[:72]
+            if resolved_cat == "director" and dir_name and not movie_query:
+                if act_names:
+                    display_title = f"{dir_name} × {' & '.join(act_names[:2])}"
+                else:
+                    display_title = f"{dir_name}'s Next Movie"
             langs_str, og_lang, country_flag = _infer_meta_lang_and_country(headline, platform=platform)
+            fallback_date = (
+                "TBA / Pending"
+                if resolved_cat == "pending"
+                else "New Date TBA"
+                if resolved_cat == "postponed"
+                else "TBA"
+                if resolved_cat == "director"
+                else (pub_date[:16] if pub_date else "TBA")
+            )
             items.append({
                 "update_key": key,
                 "category": resolved_cat,
@@ -635,10 +1185,10 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 "is_postponed": is_postponed,
                 "is_pending": is_pending,
                 "headline": headline,
-                "title": movie_query or headline[:72],
+                "title": display_title,
                 "movie_query": movie_query,
                 "platform": platform or default_plat,
-                "release_date": release_date or ("TBA / Pending" if (is_pending or is_postponed) else (pub_date[:16] if pub_date else "TBA")),
+                "release_date": release_date or fallback_date,
                 "url": link,
                 "poster": "",
                 "overview": "",
@@ -649,6 +1199,10 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 "languages": langs_str,
                 "og_language": og_lang,
                 "country_flag": country_flag,
+                "director_name": dir_name,
+                "actor_names": act_names,
+                "director_photo": "",
+                "actor_photos": [],
             })
             count += 1
             if count >= limit_per_feed:
@@ -733,12 +1287,14 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
                 raw_country=raw_cc,
                 tmdb_orig_lang=orig_lang_code,
             )
+            tmdb_has_ott = platform != "Theatres / Upcoming"
+            tmdb_cat = "ott" if tmdb_has_ott else category
             out.append({
                 "update_key": _make_update_key(category, f"tmdb_{tid}"),
-                "category": category,
+                "category": tmdb_cat,
                 "is_rumour": False,
                 "is_postponed": False,
-                "is_pending": not bool(rel),
+                "is_pending": (not tmdb_has_ott) and (not bool(rel)),
                 "headline": f"{title} ({year})" if year else title,
                 "title": title,
                 "movie_query": f"{title} {year}".strip(),
@@ -782,8 +1338,24 @@ async def _enrich_with_imdb(item: dict) -> dict:
     if enriched.get("poster") and not _is_valid_poster_url(str(enriched.get("poster"))):
         enriched["poster"] = ""
     headline = str(enriched.get("headline") or "")
-    is_tmdb = str(enriched.get("url") or "").startswith("https://www.themoviedb.org/")
+    item_url = str(enriched.get("url") or "")
+    is_tmdb = item_url.startswith("https://www.themoviedb.org/")
     query = (enriched.get("movie_query") or "").strip()
+
+    # For TMDB upcoming movies, fetch real Director & lead Actor(s) from credits when posting fresh items
+    if is_tmdb and TMDB_API_KEY and not enriched.get("director_name"):
+        tid_m = re.search(r"/movie/(\d+)", item_url)
+        if tid_m:
+            try:
+                async with aiohttp.ClientSession() as session:
+                    t_dir, t_cast = await _fetch_tmdb_credits(session, int(tid_m.group(1)))
+                if t_dir:
+                    enriched["director_name"] = t_dir
+                if t_cast and not enriched.get("actor_names"):
+                    enriched["actor_names"] = t_cast
+            except Exception:
+                pass
+
     if query and not is_tmdb:
         hint_year = _extract_year_hint(headline)
         search_q = f"{query} {hint_year}" if (hint_year and str(hint_year) not in query) else query
@@ -826,6 +1398,41 @@ async def _enrich_with_imdb(item: dict) -> dict:
             enriched["poster"] = ""
             enriched["imdb_id"] = ""
             enriched["rating"] = None
+
+    # Fetch strictly verified Director & Actor portrait photos (worldwide + Indian cinema!)
+    dir_raw = str(enriched.get("director_name") or "").strip()
+    act_raw_list = [str(a).strip() for a in (enriched.get("actor_names") or []) if str(a).strip()]
+    if dir_raw or (enriched.get("category") == "director" and act_raw_list):
+        try:
+            async with aiohttp.ClientSession() as p_session:
+                if dir_raw:
+                    v_dir_name, v_dir_photo = await _lookup_verified_person_photo(p_session, dir_raw, role="director")
+                    if v_dir_name:
+                        enriched["director_name"] = v_dir_name
+                    if v_dir_photo:
+                        enriched["director_photo"] = v_dir_photo
+                verified_actors: list[str] = []
+                verified_actor_photos: list[dict] = []
+                for a_nm in act_raw_list[:2]:
+                    v_act_name, v_act_photo = await _lookup_verified_person_photo(p_session, a_nm, role="actor")
+                    final_act = v_act_name or a_nm
+                    verified_actors.append(final_act)
+                    if v_act_photo:
+                        verified_actor_photos.append({"name": final_act, "photo": v_act_photo})
+                if verified_actors:
+                    enriched["actor_names"] = verified_actors
+                if verified_actor_photos:
+                    enriched["actor_photos"] = verified_actor_photos
+        except Exception as exc:
+            logger.debug("Director/actor photo enrich skip: %s", exc)
+
+    # Refresh clean headline title for director-collab cards after verifying exact names
+    if enriched.get("category") == "director" and enriched.get("director_name") and not enriched.get("imdb_id"):
+        d_nm = str(enriched["director_name"])
+        a_list = [str(a) for a in (enriched.get("actor_names") or []) if str(a).strip()]
+        if not enriched.get("movie_query"):
+            enriched["title"] = f"{d_nm} × {' & '.join(a_list[:2])}" if a_list else f"{d_nm}'s Next Movie"
+
     if not enriched.get("country_flag"):
         l_str, og_l, c_flag = _infer_meta_lang_and_country(
             f"{enriched.get('headline') or ''} {enriched.get('overview') or ''}",
@@ -842,27 +1449,36 @@ async def _enrich_with_imdb(item: dict) -> dict:
 def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup]:
     cat = str(item.get("category") or "upcoming")
     combined_txt = f"{item.get('headline') or ''} {item.get('overview') or ''}"
-    is_rumour = bool(item.get("is_rumour")) or _is_rumour_text(combined_txt, cat)
-    is_postponed = bool(item.get("is_postponed")) or cat == "postponed" or bool(_POSTPONED_RE.search(combined_txt))
-    is_pending = bool(item.get("is_pending")) or cat == "pending" or bool(_PENDING_RE.search(combined_txt))
+    is_ott, is_rumour, is_postponed, is_pending = _resolve_update_status(
+        item,
+        combined_txt,
+        cat,
+        platform=str(item.get("platform") or ""),
+        rel_date=str(item.get("release_date") or ""),
+    )
     header_map = {
-        "ott": f"<b>🍿 {fmt('UPCOMING OTT RELEASE')}</b>",
+        "ott": f"<b>🍿 {fmt('OFFICIAL OTT')}</b>",
         "upcoming": f"<b>📅 {fmt('UPCOMING RELEASE')}</b>",
+        "director": f"<b>🎬 {fmt('DIRECTOR NEXT MOVIE')}</b>",
         "postponed": f"<b>⏳ {fmt('POSTPONED / NEW DATE')}</b>",
-        "pending": f"<b>🕒 {fmt('PENDING / AWAITED')}</b>",
+        "pending": f"<b>🕒 {fmt('PENDING RELEASE')}</b>",
         "teaser": f"<b>⚡ {fmt('OFFICIAL TEASER')}</b>",
         "trailer": f"<b>🎞 {fmt('OFFICIAL TRAILER')}</b>",
         "song": f"<b>🎵 {fmt('SONG / ALBUM / OST')}</b>",
         "rumour": f"<b>⚠️ {fmt('RUMOUR / BUZZ')}</b>",
         "news": f"<b>🔥 {fmt('UPCOMING UPDATE')}</b>",
     }
-    header = header_map.get(cat, f"<b>🎬 {fmt('UPCOMING UPDATE')}</b>")
+    # If an item is OTT and wasn't explicitly categorized as director/postponed/rumour, show OFFICIAL OTT header!
+    eff_cat = "ott" if (is_ott and cat not in ("director", "postponed", "rumour", "teaser", "trailer", "song")) else ("upcoming" if (cat == "pending" and not is_pending) else cat)
+    header = header_map.get(eff_cat, f"<b>🎬 {fmt('UPCOMING UPDATE')}</b>")
     if is_rumour:
         status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>"
     elif is_postponed:
         status_badge = f"<b>⏳ {fmt('POSTPONED')}</b>"
     elif is_pending:
         status_badge = f"<b>🕒 {fmt('PENDING')}</b>"
+    elif is_ott:
+        status_badge = f"<b>✅ {fmt('OFFICIAL OTT')}</b>"
     else:
         status_badge = f"<b>✅ {fmt('CONFIRMED')}</b>"
     title = escape(str(item.get("title") or "Movie Update"))
@@ -871,6 +1487,14 @@ def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup
     rel_date = escape(str(item.get("release_date") or "TBA"))
     rating_val = item.get("rating")
     imdb_line = f"<b>{rating_val} / 10</b>" if rating_val else f"<i>{fmt('Check IMDb')}</i>"
+
+    director_name = str(item.get("director_name") or "").strip()
+    actor_names = [str(a).strip() for a in (item.get("actor_names") or []) if str(a).strip()]
+    crew_lines = ""
+    if director_name:
+        crew_lines += f"<b>◈</b>  {fmt('Director')}: <b>{escape(director_name)}</b>\n"
+    if actor_names:
+        crew_lines += f"<b>◈</b>  {fmt('Actor(s)')}: <b>{escape(', '.join(actor_names[:2]))}</b>\n"
 
     langs_val = str(item.get("languages") or "").strip()
     og_val = str(item.get("og_language") or "").strip()
@@ -903,6 +1527,7 @@ def format_channel_update_caption(item: dict) -> tuple[str, InlineKeyboardMarkup
         f"{DIVIDER}\n"
         f"{title_line}\n\n"
         f"<b>◈</b>  {fmt('Status')}: {status_badge}\n"
+        f"{crew_lines}"
         f"<b>◈</b>  {fmt('Country')}: <b>{escape(c_flag_val)}</b>\n"
         f"{lang_lines}"
         f"<b>◈</b>  {fmt('Type / Platform')}: <b>{platform}</b>\n"
@@ -1000,15 +1625,21 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
 
     dm_cat = str(item.get("category") or "")
     dm_txt = f"{title} {overview}"
-    is_rumour = _is_rumour_text(dm_txt, dm_cat)
-    is_postponed = dm_cat == "postponed" or bool(_POSTPONED_RE.search(dm_txt))
-    is_pending = dm_cat == "pending" or bool(_PENDING_RE.search(dm_txt))
+    is_ott, is_rumour, is_postponed, is_pending = _resolve_update_status(
+        item,
+        dm_txt,
+        dm_cat,
+        platform=platform,
+        rel_date=rel_date,
+    )
     if is_rumour:
         status_badge = f"<b>⚠️ {fmt('RUMOUR')}</b>"
     elif is_postponed:
         status_badge = f"<b>⏳ {fmt('POSTPONED')}</b>"
     elif is_pending:
         status_badge = f"<b>🕒 {fmt('PENDING')}</b>"
+    elif is_ott:
+        status_badge = f"<b>✅ {fmt('OFFICIAL OTT')}</b>"
     else:
         status_badge = f"<b>✅ {fmt('CONFIRMED')}</b>"
     langs_val = str(item.get("languages") or "").strip()
@@ -1024,16 +1655,43 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
         og_val = og_val or inf_og
         c_flag_val = c_flag_val or inf_cf
     flag_only = c_flag_val.split(" ", 1)[0] if c_flag_val else "🌐"
-    lang_lbl = fmt("OTT Languages") if str(item.get("category") or "") == "ott" else fmt("Release Language")
+    lang_lbl = fmt("OTT Languages") if is_ott else fmt("Release Language")
+    # Parse stored verified Director / Actor metadata from overview (no DB schema change required!)
+    dm_dir = ""
+    dm_actors: list[str] = []
+    dir_line_m = re.search(r"Director:\s*([^\n|]+)", overview)
+    act_line_m = re.search(r"Actor(?:\(s\))?:\s*([^\n|]+)", overview)
+    if dir_line_m:
+        dm_dir = dir_line_m.group(1).strip()
+    if act_line_m:
+        dm_actors = [a.strip() for a in act_line_m.group(1).split(",") if a.strip()][:2]
+    if not dm_dir and not dm_actors and (dm_cat == "director" or _DIRECTOR_SIGNAL_RE.search(f"{title} {overview}")):
+        dm_dir, dm_actors = _extract_director_actor_from_headline(f"{overview or title}")
+
+    crew_dm_lines = ""
+    if dm_dir:
+        crew_dm_lines += f"<b>◈</b>  {fmt('Director')}: <b>{escape(dm_dir)}</b>\n"
+    if dm_actors:
+        crew_dm_lines += f"<b>◈</b>  {fmt('Actor(s)')}: <b>{escape(', '.join(dm_actors))}</b>\n"
+
     # mode == "src" (or any other release detail tap)
     title_line = f"{flag_only} <b>{escape(title)}</b> ({escape(year)})" if year else f"{flag_only} <b>{escape(title)}</b>"
     note_block = f"\n<blockquote>{escape(overview[:520])}</blockquote>" if overview else ""
     rating_line = f"<b>{escape(str(rating))} / 10</b>" if rating else f"<i>{fmt('Check IMDb')}</i>"
+    if dm_cat == "director":
+        dm_header = f"<b>🎬 {fmt('DIRECTOR NEXT MOVIE')}</b>"
+    elif is_ott:
+        dm_header = f"<b>🍿 {fmt('OFFICIAL OTT')}</b>"
+    elif is_pending:
+        dm_header = f"<b>🕒 {fmt('PENDING RELEASE')}</b>"
+    else:
+        dm_header = f"<b>📰 {fmt('RELEASE UPDATE DETAILS')}</b>"
     caption = (
-        f"<b>📰 {fmt('RELEASE UPDATE DETAILS')}</b>\n"
+        f"{dm_header}\n"
         f"{DIVIDER}\n"
         f"{title_line}\n\n"
         f"<b>◈</b>  {fmt('Status')}: {status_badge}\n"
+        f"{crew_dm_lines}"
         f"<b>◈</b>  {fmt('Country')}: <b>{escape(c_flag_val)}</b>\n"
         f"<b>◈</b>  {fmt('OG Language')}: <b>{escape(og_val)}</b>\n"
         f"<b>◈</b>  {lang_lbl}: <b>{escape(langs_val)}</b>\n"
@@ -1055,6 +1713,42 @@ async def send_release_in_dm(message, mode: str, update_key: str) -> bool:
         InlineKeyboardButton(text=f"←  {fmt('Menu')}", callback_data="menu:home"),
     ])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    # For director/actor updates, build verified split-portrait card on the fly in DM!
+    if dm_cat == "director" and (dm_dir or dm_actors):
+        try:
+            async with aiohttp.ClientSession() as p_sess:
+                card_entries: list[tuple[str, str, bytes]] = []
+                single_url = ""
+                if dm_dir:
+                    vdn, vdu = await _lookup_verified_person_photo(p_sess, dm_dir, role="director")
+                    if vdu:
+                        single_url = vdu
+                        db = await _download_image_bytes(p_sess, vdu)
+                        if db:
+                            card_entries.append(("DIRECTOR", vdn or dm_dir, db))
+                for an in dm_actors[:2]:
+                    van, vau = await _lookup_verified_person_photo(p_sess, an, role="actor")
+                    if vau:
+                        single_url = single_url or vau
+                        ab = await _download_image_bytes(p_sess, vau)
+                        if ab:
+                            card_entries.append(("ACTOR", van or an, ab))
+                if len(card_entries) >= 2:
+                    card_bytes = _build_director_actor_card(card_entries)
+                    if card_bytes:
+                        await message.answer_photo(
+                            photo=BufferedInputFile(card_bytes, filename="director_update.jpg"),
+                            caption=caption,
+                            reply_markup=kb,
+                        )
+                        return True
+                if single_url:
+                    await message.answer_photo(photo=single_url, caption=caption, reply_markup=kb)
+                    return True
+        except Exception:
+            pass
+
     if _is_valid_poster_url(poster):
         try:
             await message.answer_photo(photo=poster, caption=caption, reply_markup=kb)
@@ -1081,6 +1775,7 @@ def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup
             dt = escape(str(it.get("release_date") or "TBA"))
             badge_map = {
                 "ott": "🍿",
+                "director": "🎬",
                 "postponed": "⏳",
                 "pending": "🕒",
                 "teaser": "⚡",
@@ -1092,13 +1787,23 @@ def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup
             }
             cat_str = str(it.get("category") or "upcoming")
             comb = str(it.get("headline") or "")
-            badge = badge_map.get(cat_str, "🎬")
-            if it.get("is_rumour") or _is_rumour_text(comb, cat_str):
+            is_ott_l, is_rum_l, is_post_l, is_pend_l = _resolve_update_status(
+                it,
+                comb,
+                cat_str,
+                platform=str(it.get("platform") or ""),
+                rel_date=str(it.get("release_date") or ""),
+            )
+            eff_cat_l = "ott" if (is_ott_l and cat_str not in ("director", "postponed", "rumour", "teaser", "trailer", "song")) else ("upcoming" if (cat_str == "pending" and not is_pend_l) else cat_str)
+            badge = badge_map.get(eff_cat_l, "🎬")
+            if is_rum_l:
                 st_tag = "⚠️ RUMOUR"
-            elif it.get("is_postponed") or cat_str == "postponed" or _POSTPONED_RE.search(comb):
+            elif is_post_l:
                 st_tag = "⏳ POSTPONED"
-            elif it.get("is_pending") or cat_str == "pending" or _PENDING_RE.search(comb):
+            elif is_pend_l:
                 st_tag = "🕒 PENDING"
+            elif is_ott_l:
+                st_tag = "✅ OFFICIAL OTT"
             else:
                 st_tag = "✅ CONFIRMED"
             lines.append(f"{idx}. {badge} <b>{t}</b>\n    <i>{plat}</i> · <code>{dt}</code> · {st_tag}")
@@ -1146,8 +1851,72 @@ def _normalize_chat_target(raw: str) -> int | str:
 
 async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> None:
     caption, kb = format_channel_update_caption(item)
+    cat = str(item.get("category") or "")
     poster = str(item.get("poster") or "").strip()
-    if poster.startswith("http"):
+    dir_name = str(item.get("director_name") or "").strip()
+    dir_photo = str(item.get("director_photo") or "").strip()
+    actor_photos = [p for p in (item.get("actor_photos") or []) if isinstance(p, dict) and p.get("photo")]
+
+    # Prioritize verified Director + Actor split-portrait card on director next-movie & collab updates!
+    if dir_photo and actor_photos and (cat == "director" or not _is_valid_poster_url(poster)):
+        try:
+            async with aiohttp.ClientSession() as img_sess:
+                card_entries: list[tuple[str, str, bytes]] = []
+                d_bytes = await _download_image_bytes(img_sess, dir_photo)
+                if d_bytes:
+                    card_entries.append(("DIRECTOR", dir_name or "Director", d_bytes))
+                for ap in actor_photos[:2]:
+                    a_bytes = await _download_image_bytes(img_sess, str(ap.get("photo") or ""))
+                    if a_bytes:
+                        card_entries.append(("ACTOR", str(ap.get("name") or "Actor"), a_bytes))
+            if len(card_entries) >= 2:
+                card_bytes = _build_director_actor_card(card_entries)
+                if card_bytes:
+                    await bot.send_photo(
+                        chat_id=target,
+                        photo=BufferedInputFile(card_bytes, filename="director_update.jpg"),
+                        caption=caption,
+                        reply_markup=kb,
+                    )
+                    return
+        except TelegramBadRequest:
+            pass
+        except Exception as exc:
+            logger.debug("Split card send fallback: %s", exc)
+
+    # Director photo + verified movie poster side-by-side when no actor photo is present
+    if cat == "director" and dir_photo and _is_valid_poster_url(poster):
+        try:
+            async with aiohttp.ClientSession() as img_sess:
+                d_bytes = await _download_image_bytes(img_sess, dir_photo)
+                p_bytes = await _download_image_bytes(img_sess, poster)
+            if d_bytes and p_bytes:
+                card_bytes = _build_director_actor_card([
+                    ("DIRECTOR", dir_name or "Director", d_bytes),
+                    ("MOVIE", str(item.get("title") or "Next Film"), p_bytes),
+                ])
+                if card_bytes:
+                    await bot.send_photo(
+                        chat_id=target,
+                        photo=BufferedInputFile(card_bytes, filename="director_movie.jpg"),
+                        caption=caption,
+                        reply_markup=kb,
+                    )
+                    return
+        except Exception:
+            pass
+
+    # Single verified portrait fallback for director updates
+    if cat == "director" and (dir_photo or actor_photos):
+        single_photo = dir_photo or str(actor_photos[0].get("photo") or "")
+        if _is_valid_person_photo_url(single_photo):
+            try:
+                await bot.send_photo(chat_id=target, photo=single_photo, caption=caption, reply_markup=kb)
+                return
+            except TelegramBadRequest:
+                pass
+
+    if _is_valid_poster_url(poster):
         try:
             await bot.send_photo(chat_id=target, photo=poster, caption=caption, reply_markup=kb)
             return
@@ -1193,6 +1962,14 @@ async def post_new_updates_to_channel(
     to_post = fresh[:max_posts]
     for it in to_post:
         enriched = await _enrich_with_imdb(it)
+        store_overview = str(enriched.get("overview") or enriched.get("headline") or "")
+        d_nm = str(enriched.get("director_name") or "").strip()
+        a_nms = [str(a).strip() for a in (enriched.get("actor_names") or []) if str(a).strip()]
+        if d_nm and "Director:" not in store_overview:
+            crew_tag = f"Director: {d_nm}"
+            if a_nms:
+                crew_tag += f" | Actor(s): {', '.join(a_nms[:2])}"
+            store_overview = f"{crew_tag}\n{store_overview}".strip()
         try:
             await mark_update_posted(
                 enriched["update_key"],
@@ -1201,8 +1978,8 @@ async def post_new_updates_to_channel(
                 enriched.get("platform", ""),
                 enriched.get("release_date", ""),
                 enriched.get("url", ""),
-                poster=str(enriched.get("poster") or ""),
-                overview=str(enriched.get("overview") or enriched.get("headline") or ""),
+                poster=str(enriched.get("poster") or enriched.get("director_photo") or ""),
+                overview=store_overview,
                 imdb_id=str(enriched.get("imdb_id") or ""),
                 lb_url=str(enriched.get("lb_url") or ""),
                 year=str(enriched.get("year") or ""),
