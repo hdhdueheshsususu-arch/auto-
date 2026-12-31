@@ -413,12 +413,16 @@ async def _run_auto_announcements(bot: Bot) -> None:
 async def _run_channel_release_updates(bot: Bot) -> None:
     try:
         from utils.releases import (
+            post_monthly_ott_release_report,
             post_monthly_roundup_to_channel,
             post_new_updates_to_channel,
             post_weekly_ott_digest_to_channel,
+            run_monthly_news_cleanup,
         )
+        await run_monthly_news_cleanup(bot, force=False)
         await post_new_updates_to_channel(bot, force=False, max_posts=6)
         await post_weekly_ott_digest_to_channel(bot, force=False)
+        await post_monthly_ott_release_report(bot, force=False)
         await post_monthly_roundup_to_channel(bot, force=False)
     except Exception as exc:
         logger.warning("Release updater cycle failed: %s", exc)
