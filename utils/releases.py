@@ -1,4 +1,5 @@
 import asyncio
+import calendar
 import datetime
 import hashlib
 import io
@@ -64,6 +65,45 @@ except ImportError:
 
     async def record_verification_event(update_key: str, title: str, category: str, decision: str, reason: str, source_name: str = "", url: str = "", release_date: str = "", lifecycle_status: str = "") -> None:  # type: ignore[misc]
         return None
+try:
+    from database.db import (
+        get_monthly_report,
+        get_regular_posts_for_month,
+        get_verified_ott_releases_for_month,
+        mark_channel_post_deleted,
+        record_channel_post,
+        record_cleanup_log,
+        record_verified_ott_release,
+        save_monthly_report,
+    )
+except ImportError:
+    async def record_channel_post(chat_id, message_id: int, update_key: str, post_kind: str = "regular", post_month: str = "") -> None:  # type: ignore[misc]
+        return None
+
+    async def get_regular_posts_for_month(chat_id, post_month: str) -> list[dict]:  # type: ignore[misc]
+        return []
+
+    async def mark_channel_post_deleted(row_id: int) -> None:  # type: ignore[misc]
+        return None
+
+    async def record_verified_ott_release(entity_key: str, release_month: str, title: str, platform: str, ott_release_date: str = "", og_language: str = "", source_name: str = "", evidence_url: str = "", verified_status: str = "RELEASED") -> None:  # type: ignore[misc]
+        return None
+
+    async def get_verified_ott_releases_for_month(release_month: str) -> list[dict]:  # type: ignore[misc]
+        return []
+
+    async def save_monthly_report(report_month: str, chat_id, message_id: int, item_count: int, pinned: bool = False) -> None:  # type: ignore[misc]
+        return None
+
+    async def get_monthly_report(report_month: str) -> dict | None:  # type: ignore[misc]
+        return None
+
+    async def record_cleanup_log(cleanup_month: str, chat_id, attempted: int, deleted_count: int, failed_count: int) -> None:  # type: ignore[misc]
+        return None
+
+# PERMANENT STRICT NEWS PUBLICATION DATE CUTOFF:
+# Accept ONLY news originally published on or after 31 December 2026 AND <= current IST date!
+_MIN_NEWS_DATE = datetime.date(2026, 12, 31)
 from utils.fonts import DIVIDER, fmt
 from utils.imdb import lookup_movie
 
@@ -177,6 +217,14 @@ RSS_FEEDS: list[tuple[str, str]] = [
     (
         "actors",
         "https://news.google.com/rss/search?q=actor+next+movie+OR+next+film+OR+upcoming+movies+OR+signs+next+film+2027+OR+2028+Vijay+OR+Mohanlal+OR+Mammootty+OR+SRK+OR+Prabhas+OR+Ajith+OR+Hollywood+-game+-GTA&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "upcoming",
+        "https://news.google.com/rss/search?q=(%22official+announcement%22+OR+%22officially+announces%22+OR+%22production+house%22+OR+Instagram+OR+Twitter+OR+%22X+post%22)+(movie+OR+film+OR+series+OR+OTT)+(2027+OR+2028+OR+2029+OR+2030)+-game+-gaming+-GTA+-PS5+-Xbox+-Nintendo&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "upcoming",
+        "https://news.google.com/rss/search?q=(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+Disney+OR+%22Warner+Bros%22+OR+Sony+OR+YRF+OR+Hombale+OR+Dharma)+(%22official%22+OR+%22announces%22+OR+%22release+date%22)+(2027+OR+2028+OR+2029)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-US&gl=US&ceid=US:en",
     ),
 ]
 
@@ -1489,26 +1537,54 @@ def _is_non_cinema_item(text: str) -> bool:
     return False
 
 
-def _is_stale_pub_date(pub_date_str: str, headline: str = "") -> bool:
-    """Reject stale RSS articles (>90 days old) unless explicitly dated 2027+ or still pending/postponed."""
+def _parse_pub_date(pub_date_str: str) -> datetime.date | None:
+    """Parse RFC-2822 RSS pubDate or ISO date/timestamp into an Asia/Kolkata calendar date."""
     raw = (pub_date_str or "").strip()
     if not raw:
-        return False
+        return None
+    # Try ISO date / datetime first (e.g. 2026-12-31 or 2026-12-31T10:20:00Z)
+    iso_m = re.match(r"^(20\d{2}-\d{2}-\d{2})(?:[T\s](\d{2}:\d{2}(?::\d{2})?)(Z|[+\-]\d{2}:?\d{2})?)?", raw)
+    if iso_m:
+        try:
+            if iso_m.group(2):
+                norm_iso = raw.replace("Z", "+00:00")
+                dt = datetime.datetime.fromisoformat(norm_iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                return dt.astimezone(_IST_TZ).date()
+            return datetime.date.fromisoformat(iso_m.group(1))
+        except Exception:
+            pass
     try:
         dt = parsedate_to_datetime(raw)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=datetime.timezone.utc)
-        age_days = (_ist_now() - dt.astimezone(_IST_TZ)).days
+        return dt.astimezone(_IST_TZ).date()
     except Exception:
-        return False
-    if age_days <= 90:
-        return False
-    h = headline or ""
-    if re.search(r"\b20(?:2[7-9]|3\d)\b", h):
-        return False
-    if _PENDING_RE.search(h) or _VERIFIED_POSTPONED_RE.search(h):
-        return False
-    return True
+        return None
+
+
+def _validate_news_pub_date(pub_date_str: str) -> tuple[bool, str, str]:
+    """STRICT NEWS DATE CUTOFF:
+    - Minimum eligible original publication date: 2026-12-31 (_MIN_NEWS_DATE).
+    - Maximum eligible original publication date: dynamic _ist_today().
+    - Unparseable / missing date => REJECT/HOLD (unverified_pub_date).
+    Returns (allowed, reason, iso_date_str)."""
+    p_dt = _parse_pub_date(pub_date_str)
+    if p_dt is None:
+        return False, "unverified_pub_date", ""
+    iso = p_dt.isoformat()
+    if p_dt < _MIN_NEWS_DATE:
+        return False, f"before_cutoff_2026_12_31:{iso}", iso
+    if p_dt > _ist_today():
+        return False, f"future_pub_date:{iso}", iso
+    return True, "ok", iso
+
+
+def _is_stale_pub_date(pub_date_str: str, headline: str = "") -> bool:
+    """Reject ANY article published before 2026-12-31, in the future, or without a verifiable pubDate."""
+    ok, _, _ = _validate_news_pub_date(pub_date_str)
+    return not ok
 
 
 _CINEMA_RELEVANCE_RE = re.compile(
@@ -1764,8 +1840,16 @@ def verify_update_before_publish(
         return False, "non_cinema_or_game", v
     if _JUNK_CONTENT_RE.search(headline):
         return False, "junk_non_update_content", v
-    if _is_stale_pub_date(str(v.get("source_pub_date") or ""), headline):
-        return False, "stale_article", v
+    # Strict original news publication date check: 2026-12-31 <= pub_date <= today (IST)
+    # Structured TMDB future release catalog items bypass news pub_date ONLY when release_date > today!
+    is_catalog = (str(v.get("source_kind") or "") == "catalog") or url.startswith("https://www.themoviedb.org/")
+    if not is_catalog:
+        pd_ok, pd_why, pd_iso = _validate_news_pub_date(str(v.get("source_pub_date") or ""))
+        if not pd_ok:
+            if pd_why == "unverified_pub_date":
+                return False, "held_unverified_pub_date", v
+            return False, pd_why, v
+        v["source_pub_date"] = pd_iso
 
     # 2. Valid source URL (must be http/https) and verified source tier
     parsed_url = urlparse(url)
@@ -2432,12 +2516,32 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
                 continue
             if not _CINEMA_RELEVANCE_RE.search(headline):
                 continue
-            if _is_stale_pub_date(pub_date, headline):
+            pd_ok, _, pd_iso = _validate_news_pub_date(pub_date)
+            if not pd_ok:
                 continue
+            pub_date = pd_iso
             platform = _detect_platforms(headline)
             release_date = _extract_release_date(headline)
             is_ott_hint = (category == "ott") or bool(platform) or bool(_OTT_CONFIRMED_RE.search(headline))
             if _is_already_released(headline, release_date, category=category, is_ott=is_ott_hint):
+                # Capture verified ACTUAL OTT releases into monthly_ott_releases for month-end reporting!
+                if is_ott_hint and platform and _OTT_RELEASED_RE.search(headline) and _extract_source_tier(source_name, link) in ("official", "reliable"):
+                    ott_ttl = _extract_movie_query(headline) or headline[:80]
+                    ott_ek = _canonical_entity_key(ott_ttl)
+                    if ott_ek:
+                        try:
+                            await record_verified_ott_release(
+                                ott_ek,
+                                pd_iso[:7],
+                                ott_ttl,
+                                platform,
+                                ott_release_date=pd_iso,
+                                source_name=source_name,
+                                evidence_url=link,
+                                verified_status="RELEASED",
+                            )
+                        except Exception:
+                            pass
                 continue
             dir_name, act_names = _extract_director_actor_from_headline(headline)
             is_dir_update = category == "director" or (bool(dir_name) and bool(_DIRECTOR_SIGNAL_RE.search(headline)))
@@ -2715,6 +2819,7 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
                 "expected_shoot_date": "",
                 "music_subtype": "",
                 "source_name": "TMDB",
+                "source_kind": "catalog",
                 "headline": f"{title} ({year})" if year else title,
                 "title": title,
                 "movie_query": f"{title} {year}".strip(),
@@ -2775,6 +2880,7 @@ async def _fetch_tmdb_updates(session: aiohttp.ClientSession) -> list[dict]:
                         "expected_shoot_date": "",
                         "music_subtype": "",
                         "source_name": "TMDB",
+                        "source_kind": "catalog",
                         "headline": f"{stitle} Series ({syear})" if syear else f"{stitle} Series",
                         "title": stitle,
                         "movie_query": f"{stitle} {syear}".strip(),
@@ -3185,9 +3291,13 @@ def _build_professional_card_text(item: dict, is_dm: bool = False) -> tuple[str,
         lines.append(f"<b>◈</b>  {fmt('IMDb')}: <b>{rating_val} / 10</b>")
     if source_name:
         lines.append(f"<b>◈</b>  {fmt('Source')}: <b>{escape(source_name)}</b>")
+    # Separate the 4 mandatory date fields clearly (never mix News Date, Announcement Date, Release Date, Verification Date!)
     pub_date_disp = str(item.get("source_pub_date") or "").strip()
     if pub_date_disp:
         lines.append(f"<b>◈</b>  {fmt('News Date')}: <b>{escape(pub_date_disp[:22])}</b>")
+    ver_date_disp = str(item.get("verified_at") or "").strip()
+    if ver_date_disp:
+        lines.append(f"<b>◈</b>  {fmt('Verified')}: <b>{escape(ver_date_disp[:12])}</b>")
 
     footer = f"\n\n<i>— {escape(BRAND_NAME)} · @{escape(BOT_USERNAME or 'multivoxbot')}</i>" if not is_dm else ""
     body = "\n".join(lines)
@@ -3471,7 +3581,7 @@ def _normalize_chat_target(raw: str) -> int | str:
     return s
 
 
-async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> None:
+async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> int | None:
     caption, kb = format_channel_update_caption(item)
     cat = str(item.get("category") or "")
     poster = str(item.get("poster") or "").strip()
@@ -3494,13 +3604,13 @@ async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> None:
             if len(card_entries) >= 2:
                 card_bytes = _build_director_actor_card(card_entries)
                 if card_bytes:
-                    await bot.send_photo(
+                    sent = await bot.send_photo(
                         chat_id=target,
                         photo=BufferedInputFile(card_bytes, filename="director_update.jpg"),
                         caption=caption,
                         reply_markup=kb,
                     )
-                    return
+                    return getattr(sent, "message_id", None)
         except TelegramBadRequest:
             pass
         except Exception as exc:
@@ -3518,13 +3628,13 @@ async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> None:
                     ("MOVIE", str(item.get("title") or "Next Film"), p_bytes),
                 ])
                 if card_bytes:
-                    await bot.send_photo(
+                    sent = await bot.send_photo(
                         chat_id=target,
                         photo=BufferedInputFile(card_bytes, filename="director_movie.jpg"),
                         caption=caption,
                         reply_markup=kb,
                     )
-                    return
+                    return getattr(sent, "message_id", None)
         except Exception:
             pass
 
@@ -3533,18 +3643,19 @@ async def _send_channel_item(bot: Bot, target: int | str, item: dict) -> None:
         single_photo = dir_photo or str(actor_photos[0].get("photo") or "")
         if _is_valid_person_photo_url(single_photo):
             try:
-                await bot.send_photo(chat_id=target, photo=single_photo, caption=caption, reply_markup=kb)
-                return
+                sent = await bot.send_photo(chat_id=target, photo=single_photo, caption=caption, reply_markup=kb)
+                return getattr(sent, "message_id", None)
             except TelegramBadRequest:
                 pass
 
     if _is_valid_poster_url(poster):
         try:
-            await bot.send_photo(chat_id=target, photo=poster, caption=caption, reply_markup=kb)
-            return
+            sent = await bot.send_photo(chat_id=target, photo=poster, caption=caption, reply_markup=kb)
+            return getattr(sent, "message_id", None)
         except TelegramBadRequest:
             pass
-    await bot.send_message(chat_id=target, text=caption, reply_markup=kb, disable_web_page_preview=False)
+    sent = await bot.send_message(chat_id=target, text=caption, reply_markup=kb, disable_web_page_preview=False)
+    return getattr(sent, "message_id", None)
 
 
 async def _fetch_article_context(session: aiohttp.ClientSession, url: str) -> dict:
@@ -3633,10 +3744,11 @@ async def _live_verify_before_post(session: aiohttp.ClientSession, item: dict) -
             if art.get("final_url"):
                 item["final_source_url"] = art["final_url"]
             art_pub = str(art.get("pub_date") or "")
-            if art_pub and not item.get("source_pub_date"):
-                item["source_pub_date"] = art_pub
-            if art_pub and _is_stale_pub_date(art_pub, headline):
-                return False, "article_stale_pub_date"
+            if art_pub:
+                pd_ok_art, pd_why_art, pd_iso_art = _validate_news_pub_date(art_pub)
+                if not pd_ok_art:
+                    return False, f"article_{pd_why_art}"
+                item["source_pub_date"] = pd_iso_art
             check_blob = f"{art.get('desc') or ''} {art.get('body') or ''}"[:1800]
             if check_blob:
                 # Only reject on article body if it strongly concerns THIS item (title tokens appear in body)
@@ -3937,7 +4049,18 @@ async def post_new_updates_to_channel(
                     og_language=str(enriched.get("og_language") or ""),
                     country_flag=str(enriched.get("country_flag") or ""),
                 )
-                await _send_channel_item(bot, target, enriched)
+                msg_id = await _send_channel_item(bot, target, enriched)
+                if msg_id:
+                    try:
+                        await record_channel_post(
+                            target,
+                            int(msg_id),
+                            str(enriched.get("update_key") or ""),
+                            post_kind="regular",
+                            post_month=_ist_today().strftime("%Y-%m"),
+                        )
+                    except Exception:
+                        pass
                 try:
                     await record_verification_event(
                         str(enriched.get("update_key") or ""),
@@ -3975,6 +4098,168 @@ async def post_new_updates_to_channel(
             )
 
     return posted, f"Posted {posted} fresh update(s) to {channel}"
+
+
+async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool, str]:
+    """On the 1st day of every month, delete ONLY the previous month's regular bot news posts
+    from Telegram while preserving ALL permanent database records (posted_updates, released_registry,
+    verification_history, monthly reports, and admin messages) forever."""
+    channel = await get_active_updates_channel()
+    if not channel:
+        return False, "No channel set"
+    today = _ist_today()
+    ym = today.strftime("%Y-%m")
+    if not force:
+        if today.day != 1:
+            return False, "Not 1st of month"
+        if (await get_bot_setting("last_monthly_cleanup_ym", "")).strip() == ym:
+            return False, "Already cleaned up this month"
+
+    # Compute previous calendar month YYYY-MM dynamically
+    first_of_this_month = datetime.date(today.year, today.month, 1)
+    prev_month_end = first_of_this_month - datetime.timedelta(days=1)
+    prev_ym = prev_month_end.strftime("%Y-%m")
+    target = _normalize_chat_target(channel)
+
+    rows = await get_regular_posts_for_month(target, prev_ym)
+    attempted = len(rows)
+    deleted_cnt = 0
+    failed_cnt = 0
+    for r in rows:
+        row_id = int(r["id"])
+        mid = int(r["message_id"])
+        try:
+            await bot.delete_message(chat_id=target, message_id=mid)
+            await mark_channel_post_deleted(row_id)
+            deleted_cnt += 1
+            await asyncio.sleep(0.08)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after)
+            try:
+                await bot.delete_message(chat_id=target, message_id=mid)
+                await mark_channel_post_deleted(row_id)
+                deleted_cnt += 1
+            except Exception:
+                failed_cnt += 1
+        except TelegramBadRequest as exc:
+            # Message already deleted manually by admin — mark clean without touching permanent history
+            if "not found" in str(exc).lower() or "delete" in str(exc).lower():
+                await mark_channel_post_deleted(row_id)
+            else:
+                failed_cnt += 1
+        except Exception:
+            failed_cnt += 1
+
+    await record_cleanup_log(prev_ym, target, attempted, deleted_cnt, failed_cnt)
+    await set_bot_setting("last_monthly_cleanup_ym", ym)
+    logger.info("Monthly cleanup (%s): attempted=%s deleted=%s failed=%s", prev_ym, attempted, deleted_cnt, failed_cnt)
+    return True, f"Cleanup for {prev_ym}: deleted {deleted_cnt}/{attempted} (failed {failed_cnt})"
+
+
+async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tuple[bool, str]:
+    """At the end of every month, collect VERIFIED ACTUALLY-RELEASED OTT movies from that month,
+    publish a separate report card, automatically PIN it in the channel/group, and record its
+    message_id + month in monthly_reports. NEVER invents fake movies, platforms, or dates."""
+    channel = await get_active_updates_channel()
+    if not channel:
+        return False, "No channel set"
+    today = _ist_today()
+    ym = today.strftime("%Y-%m")
+    last_day = calendar.monthrange(today.year, today.month)[1]
+    if not force:
+        if not await is_autopost_enabled():
+            return False, "Auto-post OFF"
+        if today.day != last_day:
+            return False, "Not end of month"
+        if await get_monthly_report(ym):
+            return False, "Monthly OTT report already posted"
+
+    # Gather verified actual OTT releases stored during this month
+    releases = await get_verified_ott_releases_for_month(ym)
+    if not releases:
+        # Also run one live RSS scan for verified OTT_RELEASED items published inside this month (>= 2026-12-31)
+        try:
+            async with aiohttp.ClientSession() as sess:
+                scan_url = "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22OTT+released%22+OR+%22available+to+stream%22)+(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+%22Apple+TV%22)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en"
+                async with sess.get(scan_url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200:
+                        root = ET.fromstring(await resp.read())
+                        for item in root.findall(".//item")[:20]:
+                            raw_t = (item.findtext("title") or "").strip()
+                            lnk = (item.findtext("link") or "").strip()
+                            pdt = (item.findtext("pubDate") or "").strip()
+                            if not raw_t or not lnk:
+                                continue
+                            pd_ok, _, pd_iso = _validate_news_pub_date(pdt)
+                            if not pd_ok or not pd_iso.startswith(ym):
+                                continue
+                            src = _extract_source_name(raw_t)
+                            if _extract_source_tier(src, lnk) not in ("official", "reliable"):
+                                continue
+                            hl = _strip_source_suffix(unescape(raw_t))
+                            if _is_non_cinema_item(hl) or not _OTT_RELEASED_RE.search(hl):
+                                continue
+                            plat = _detect_platforms(hl)
+                            ttl = _extract_movie_query(hl)
+                            if not plat or not ttl:
+                                continue
+                            ek = _canonical_entity_key(ttl)
+                            if not ek:
+                                continue
+                            await record_verified_ott_release(
+                                ek, ym, ttl, plat,
+                                ott_release_date=pd_iso, source_name=src, evidence_url=lnk, verified_status="RELEASED",
+                            )
+            releases = await get_verified_ott_releases_for_month(ym)
+        except Exception as exc:
+            logger.debug("Monthly OTT live scan skip: %s", exc)
+
+    if not releases:
+        logger.info("Monthly OTT report (%s): no verified actual OTT releases recorded.", ym)
+        return False, f"No verified OTT releases for {ym}"
+
+    month_label = today.strftime("%B %Y").upper()
+    lines = [
+        f"<b>📺 {fmt(f'MONTHLY OTT RELEASES – {month_label}')}</b>",
+        DIVIDER,
+    ]
+    for idx, r in enumerate(releases[:40], start=1):
+        ttl = escape(str(r.get("title") or "").strip())
+        plat = escape(str(r.get("platform") or "").strip())
+        lang = str(r.get("og_language") or "").strip()
+        dt = str(r.get("ott_release_date") or "").strip()
+        src = str(r.get("source_name") or "").strip()
+        lines.append(f"<b>{idx}. {ttl}</b> – {plat}")
+        meta = []
+        if lang:
+            meta.append(escape(lang))
+        if dt:
+            meta.append(f"Released: {escape(dt)}")
+        if src:
+            meta.append(f"Source: {escape(src)}")
+        if meta:
+            lines.append(f"   <i>{' · '.join(meta)}</i>")
+    lines.append(f"\n<i>— {escape(BRAND_NAME)} · @{escape(BOT_USERNAME or 'multivoxbot')}</i>")
+    text = "\n".join(lines)[:4000]
+
+    target = _normalize_chat_target(channel)
+    try:
+        sent = await bot.send_message(chat_id=target, text=text, disable_web_page_preview=True)
+        mid = int(getattr(sent, "message_id", 0) or 0)
+        pinned_ok = False
+        if mid > 0:
+            try:
+                await bot.pin_chat_message(chat_id=target, message_id=mid, disable_notification=True)
+                pinned_ok = True
+            except Exception as pin_exc:
+                logger.warning("Pin monthly OTT report failed (%s): %s", target, pin_exc)
+            await record_channel_post(target, mid, f"monthly_ott_{ym}", post_kind="monthly_ott_report", post_month=ym)
+            await save_monthly_report(ym, target, mid, len(releases), pinned=pinned_ok)
+        logger.info("Monthly OTT report (%s) posted: count=%s pinned=%s", ym, len(releases), pinned_ok)
+        return True, f"Monthly OTT report for {month_label} posted ({len(releases)} movies, pinned={pinned_ok})"
+    except Exception as exc:
+        logger.warning("Monthly OTT report send failed: %s", exc)
+        return False, f"Failed: {exc}"
 
 
 async def post_monthly_roundup_to_channel(bot: Bot, force: bool = False) -> tuple[bool, str]:
