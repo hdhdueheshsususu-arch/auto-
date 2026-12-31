@@ -1729,6 +1729,32 @@ def _canonical_entity_key(title: str, item: dict | None = None) -> str:
     return " ".join(tokens[:5])
 
 
+_GENERIC_RSS_SKIP_TITLES: frozenset[str] = frozenset({
+    "here", "root", "there", "this", "that", "time", "home", "life", "love",
+    "next", "last", "live", "news", "star", "hero", "king", "play", "game",
+    "part", "full", "best", "back", "more", "good", "open", "free", "real",
+    "true", "make", "take", "look", "show", "film", "movie", "song", "date",
+    "year", "week", "days", "name", "plan", "talk", "wait", "over", "only",
+    "just", "even", "both", "very", "much", "also", "such", "down", "into",
+    "from", "with", "when", "what", "your", "them", "they", "will", "have",
+    "been", "said", "says", "told", "after", "first", "world",
+})
+
+_OLD_YEAR_MENTION_RE = re.compile(r"\b(19\d{2}|20(?:0\d|1\d|2[0-5]))\b")
+
+
+def _is_safe_entity_for_registry_or_rss(ent_key: str) -> bool:
+    """Return False for empty, ultra-short, or generic single-word English titles (e.g. 'Here', 'Root')
+    that match unrelated Google News headlines and falsely poison released_registry."""
+    norm = _norm_cmp(ent_key)
+    if not norm or len(norm) < 4:
+        return False
+    words = norm.split()
+    if len(words) == 1 and words[0] in _GENERIC_RSS_SKIP_TITLES:
+        return False
+    return True
+
+
 def _dedup_bucket(category: str = "", global_state: str = "", domain: str = "", has_date: bool = False) -> str:
     """Bucket updates so duplicate announcements collide across outlets/categories, while genuinely
     new developments (e.g. OTT after theatrical, verified postponement, or a new confirmed release-date
@@ -3728,7 +3754,8 @@ async def _live_verify_before_post(session: aiohttp.ClientSession, item: dict) -
         return False, "non_cinema_or_game"
 
     # 0) Check permanent released_registry first (independent domain: theatrical vs ott vs series vs music vs events)
-    if ent_key:
+    # Skip generic single-word stopwords so any historically poisoned rows (e.g. 'here', 'root') are auto-ignored.
+    if ent_key and _is_safe_entity_for_registry_or_rss(ent_key):
         try:
             reg_st = await is_entity_released(ent_key, domain)
             if reg_st:
@@ -3821,16 +3848,20 @@ async def _live_verify_before_post(session: aiohttp.ClientSession, item: dict) -
 
     # B) Live Google News RSS cross-check (works even without TMDB_API_KEY!)
     norm_ent = _norm_cmp(mq)
-    if norm_ent and len(norm_ent) >= 3 and not is_collab_only:
+    item_yr = int(item.get("target_year") or 0)
+    if norm_ent and _is_safe_entity_for_registry_or_rss(norm_ent) and not is_collab_only:
         try:
             if domain == "ott":
-                q = f'"{mq}" ("now streaming" OR "streaming now" OR "available to stream" OR "out now on" OR "OTT released")'
+                q = f'"{mq}" (OTT OR streaming OR Netflix OR "Prime Video" OR Hotstar) ("now streaming" OR "streaming now" OR "available to stream" OR "out now on" OR "OTT released")'
             elif domain == "events":
-                q = f'"{mq}" ("held yesterday" OR "concluded" OR "took place" OR "highlights out" OR "event cancelled")'
+                q = f'"{mq}" (event OR festival OR awards OR ceremony) ("held yesterday" OR "concluded" OR "took place" OR "highlights out" OR "event cancelled")'
             elif domain == "music":
-                q = f'"{mq}" ("song out now" OR "teaser out now" OR "trailer out now" OR "watch now" OR "already released")'
+                q = f'"{mq}" (song OR album OR music OR teaser OR trailer) ("song out now" OR "teaser out now" OR "trailer out now" OR "watch now" OR "already released")'
+            elif domain == "series":
+                q = f'"{mq}" (series OR season OR show) ("now streaming" OR "released on" OR "cancelled" OR "shelved" OR "abandoned")'
             else:
-                q = f'"{mq}" ("in theatres now" OR "hits theatres today" OR "box office collection" OR "movie review" OR "released on" OR "cancelled" OR "shelved" OR "abandoned")'
+                q = f'"{mq}" (movie OR film) ("in theatres now" OR "hits theatres today" OR "box office collection" OR "movie review" OR "released on" OR "cancelled" OR "shelved" OR "abandoned")'
+            ent_boundary_re = re.compile(rf"\b{re.escape(norm_ent)}\b")
             rss_url = f"https://news.google.com/rss/search?q={quote(q)}&hl=en-IN&gl=IN&ceid=IN:en"
             async with session.get(rss_url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=8)) as resp:
                 if resp.status == 200:
@@ -3839,13 +3870,9 @@ async def _live_verify_before_post(session: aiohttp.ClientSession, item: dict) -
                     for r_item in root.findall(".//item")[:6]:
                         r_title = _strip_source_suffix(unescape((r_item.findtext("title") or "").strip()))
                         r_pub = (r_item.findtext("pubDate") or "").strip()
-                        if norm_ent not in _norm_cmp(r_title):
+                        r_title_norm = _norm_cmp(r_title)
+                        if not ent_boundary_re.search(r_title_norm):
                             continue
-                        if _is_non_cinema_item(r_title):
-                            return False, "live_rss_non_cinema_or_game"
-                        term_st = _detect_terminal_status(r_title)
-                        if term_st:
-                            return False, f"live_rss_{term_st.lower()}"
                         # Skip very old unrelated articles from prior movies/remakes with the same name (>180 days old)
                         if r_pub:
                             try:
@@ -3856,6 +3883,14 @@ async def _live_verify_before_post(session: aiohttp.ClientSession, item: dict) -
                                     continue
                             except Exception:
                                 pass
+                        # For 2027+ projects/remakes/series (e.g. Harry Potter 2027), skip headlines referencing an older release year (1900-2025)
+                        if item_yr >= 2027 and str(item_yr) not in r_title and _OLD_YEAR_MENTION_RE.search(r_title):
+                            continue
+                        if _HARD_GAMING_ONLY_RE.search(r_title) and _is_non_cinema_item(r_title):
+                            return False, "live_rss_non_cinema_or_game"
+                        term_st = _detect_terminal_status(r_title)
+                        if term_st:
+                            return False, f"live_rss_{term_st.lower()}"
                         if domain == "ott" and _OTT_RELEASED_RE.search(r_title):
                             return False, "live_rss_already_streaming"
                         if domain != "ott" and (_ALREADY_DONE_OR_RELEASED_RE.search(r_title) or _JUNK_CONTENT_RE.search(r_title)):
@@ -3925,7 +3960,7 @@ async def post_new_updates_to_channel(
                 if skip_reason.startswith(("released:", "cancelled", "shelved", "abandoned")):
                     ek = _canonical_entity_key(str(it.get("title") or ""), item=it)
                     dom = str(verified_it.get("validation_domain") or _classify_domain(str(it.get("category") or ""), str(it.get("headline") or "")))
-                    if ek:
+                    if ek and _is_safe_entity_for_registry_or_rss(ek):
                         await mark_entity_released(ek, dom, str(it.get("title") or ""), str(verified_it.get("lifecycle_status") or "RELEASED"), str(it.get("url") or ""))
             except Exception:
                 pass
@@ -3975,7 +4010,7 @@ async def post_new_updates_to_channel(
                     if any(k in live_why for k in ("already_released", "already_streaming", "cancelled", "shelved", "abandoned", "winners_announced")):
                         ek = _canonical_entity_key(str(it.get("title") or ""), item=it)
                         dom = str(it.get("validation_domain") or _classify_domain(str(it.get("category") or ""), str(it.get("headline") or "")))
-                        if ek:
+                        if ek and _is_safe_entity_for_registry_or_rss(ek):
                             st_tag = "CANCELLED" if "cancelled" in live_why else ("SHELVED" if "shelved" in live_why else ("ABANDONED" if "abandoned" in live_why else "RELEASED"))
                             await mark_entity_released(ek, dom, str(it.get("title") or ""), st_tag, str(it.get("url") or ""))
                 except Exception:
@@ -4177,6 +4212,14 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
     # Gather verified actual OTT releases stored during this month
     releases = await get_verified_ott_releases_for_month(ym)
     if not releases:
+        # Throttle live RSS scans to once every 6 hours (21600s) when empty to prevent 15s scheduler log spam
+        now_ts = int(time.time())
+        if not force:
+            last_scan = int((await get_bot_setting("last_monthly_ott_scan_at", "0")) or "0")
+            if now_ts - last_scan < 21600:
+                logger.debug("Monthly OTT report (%s): live scan throttled (6h cooldown).", ym)
+                return False, "Throttled (6h cooldown)"
+        await set_bot_setting("last_monthly_ott_scan_at", str(now_ts))
         # Also run one live RSS scan for verified OTT_RELEASED items published inside this month (>= 2026-12-31)
         try:
             async with aiohttp.ClientSession() as sess:
