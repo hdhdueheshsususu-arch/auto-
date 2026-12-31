@@ -4470,20 +4470,112 @@ async def _unpin_old_report(bot: Bot, target: str | int, report_ym: str) -> None
         pass
 
 
+_OTT_TABLE_RELEASED_RE = re.compile(
+    r"\b("
+    r"now\s+streaming|streaming\s+now|is\s+streaming|currently\s+streaming|available\s+to\s+stream|"
+    r"ott\s+released|now\s+available\s+on|begins?\s+streaming\s+today|hits?\s+ott\s+(?:now|today)?|"
+    r"(?:out|released|releasing\s+today|streaming|now\s+live)\s+(?:now\s+)?on\s+(?:netflix|prime(?:\s+video)?|jiohotstar|hotstar|sonyliv|zee5|aha|sun\s+nxt|manoramamax|saina\s+play|apple\s*tv\+?|disney\+?|max|hulu|paramount\+?|peacock|crunchyroll|viki|mubi)|"
+    r"digital\s+premiere\s+(?:out|today|now)|all\s+episodes?\s+(?:now\s+)?streaming"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_OTT_TABLE_NOT_RELEASED_RE = re.compile(
+    r"\b(will\s+stream|will\s+release|set\s+to\s+stream|to\s+stream|to\s+release|release\s+date|coming\s+soon|upcoming|expected\s+to|likely\s+to|rumou?r|leak|trailer|teaser|rights\s+sold|rights\s+bagged|rights\s+acquired|review|ending\s+explained|post[-\s]?credit|box\s+office)\b",
+    re.IGNORECASE,
+)
+
+
+def _format_ott_title_with_year(title: str, year: str = "", max_len: int = 28) -> str:
+    """Keep verified (YYYY) year always visible at the end even when long titles are clipped."""
+    clean_t = re.sub(r"\s+", " ", (title or "").strip())
+    # If title already ends with (YYYY), separate it cleanly first
+    m_yr = re.search(r"\s*\(((?:19|20)\d{2})\)\s*$", clean_t)
+    if m_yr:
+        clean_t = clean_t[: m_yr.start()].strip()
+        if not year:
+            year = m_yr.group(1)
+    yr_s = str(year or "").strip()
+    if re.fullmatch(r"(?:19|20)\d{2}", yr_s):
+        suffix = f" ({yr_s})"
+        keep = max(6, max_len - len(suffix))
+        base = clean_t if len(clean_t) <= keep else clean_t[: keep - 1].rstrip() + "…"
+        return f"{base}{suffix}"
+    return clean_t if len(clean_t) <= max_len else clean_t[: max_len - 1].rstrip() + "…"
+
+
+async def _resolve_verified_ott_year(title: str, headline: str) -> str:
+    """Verify the movie's real release year from the headline or IMDb/OMDb lookup.
+    Never guesses a year if neither source confirms it."""
+    max_yr = _ist_today().year + 1
+    # 1. Explicit 4-digit year in headline (e.g. 'Hail Mary (2026)')
+    m_hl = re.search(r"\(((?:19|20)\d{2})\)", headline or "")
+    if m_hl:
+        y = int(m_hl.group(1))
+        if 1990 <= y <= max_yr:
+            return str(y)
+    # 2. Cross-check IMDb/OMDb for exact title match (allows 2025/2026 theatrical films hitting OTT in 2027!)
+    try:
+        mv = await lookup_movie(title)
+    except Exception:
+        mv = None
+    if mv:
+        mv_t = _norm_cmp(str(mv.get("title") or ""))
+        qt = _norm_cmp(title)
+        if mv_t and qt and (mv_t == qt or (len(qt) >= 4 and qt in mv_t and len(mv_t) <= len(qt) + 8)):
+            my_m = re.search(r"((?:19|20)\d{2})", str(mv.get("year") or ""))
+            if my_m:
+                y = int(my_m.group(1))
+                if 1990 <= y <= max_yr:
+                    return str(y)
+    return ""
+
+
+_OTT_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_OTT_MONTH_PHRASE_RE = re.compile(
+    r"\b(?:in|on|since|from|released\s+(?:in|on)|streaming\s+(?:since|from))\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*(20\d{2}))?\b",
+    re.IGNORECASE,
+)
+
+
+def _matches_target_ott_month(headline: str, pub_iso: str, target_ym: str) -> bool:
+    """Verify Name+Year+Month alignment: pub_iso must belong to target_ym AND if the headline
+    explicitly names a release/streaming month (e.g. 'released in December 2026'), it must match target_ym."""
+    if not pub_iso or not pub_iso.startswith(target_ym):
+        return False
+    try:
+        t_yr, t_mo = int(target_ym[:4]), int(target_ym[5:7])
+    except Exception:
+        return False
+    for m in _OTT_MONTH_PHRASE_RE.finditer(headline or ""):
+        m_num = _OTT_MONTH_MAP.get(m.group(1).lower())
+        y_str = m.group(2)
+        if m_num and m_num != t_mo:
+            return False
+        if y_str and int(y_str) != t_yr:
+            return False
+    return True
+
+
 def _build_monthly_ott_table_text(month_label: str, releases: list[dict], updated_date: str) -> str:
-    """Format verified worldwide OTT releases in a clean aligned Movie | OTT Platform table."""
+    """Format verified worldwide OTT releases in a clean aligned Movie (Year) | OTT Platform table."""
     def _clip(val: str, width: int) -> str:
         s = re.sub(r"\s+", " ", (val or "").strip())
         return s if len(s) <= width else s[: width - 1].rstrip() + "…"
 
-    col_w = 24
+    col_w = 28
     table_lines = [
-        f"{'Movie':<{col_w}} OTT Platform",
+        f"{'Movie (Year)':<{col_w}} OTT Platform",
         f"{'-' * col_w} {'-' * 14}",
     ]
-    for r in releases[:60]:
-        ttl = _clip(str(r.get("title") or "").strip(), col_w)
-        plat = _clip(str(r.get("platform") or "").strip(), 18)
+    for r in releases[:55]:
+        ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=col_w)
+        plat = _clip(str(r.get("platform") or "").strip(), 16)
         if ttl and plat:
             table_lines.append(f"{ttl:<{col_w}} {plat}")
     table_txt = escape("\n".join(table_lines))
@@ -4491,17 +4583,19 @@ def _build_monthly_ott_table_text(month_label: str, releases: list[dict], update
         f"<b>📺 New OTT Releases – {escape(month_label)}</b>",
         DIVIDER,
         f"<pre>{table_txt}</pre>",
-        f"<i>Updated: {escape(updated_date)} · Total: {len(releases[:60])} verified worldwide · {escape(BRAND_NAME)}</i>",
+        f"<i>Updated: {escape(updated_date)} · Total: {len(releases[:55])} verified worldwide · {escape(BRAND_NAME)}</i>",
     ]
     return "\n".join(lines)[:4000]
 
 
 _WORLDWIDE_OTT_SCAN_URLS: tuple[str, ...] = (
     # 1. India (Malayalam, Tamil, Telugu, Hindi, Kannada, Pan-India)
-    "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22OTT+released%22+OR+%22available+to+stream%22+OR+%22now+available+on%22)+(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+%22Sun+NXT%22+OR+ManoramaMAX+OR+%22Saina+Play%22)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
-    # 2. Global / Hollywood / US / UK
-    "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22+OR+%22now+available+on%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Apple+TV%2B%22+OR+%22Disney%2B%22+OR+Max+OR+Hulu+OR+%22Paramount%2B%22+OR+Peacock)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-US&gl=US&ceid=US:en",
-    # 3. Korean / Japanese / European / International
+    "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22OTT+released%22+OR+%22available+to+stream%22+OR+%22now+available+on%22+OR+%22out+now+on%22)+(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+%22Sun+NXT%22+OR+ManoramaMAX+OR+%22Saina+Play%22)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
+    # 2. India released-on-platform phrasing
+    "https://news.google.com/rss/search?q=(%22released+on+Netflix%22+OR+%22released+on+Prime+Video%22+OR+%22streaming+on+Netflix%22+OR+%22streaming+on+JioHotstar%22+OR+%22streaming+on+ZEE5%22+OR+%22streaming+on+SonyLIV%22+OR+%22hits+OTT%22)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
+    # 3. Global / Hollywood / US / UK
+    "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22+OR+%22now+available+on%22+OR+%22released+on+Netflix%22+OR+%22now+on+Apple+TV%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Apple+TV%2B%22+OR+%22Disney%2B%22+OR+Max+OR+Hulu+OR+%22Paramount%2B%22+OR+Peacock)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-US&gl=US&ceid=US:en",
+    # 4. Korean / Japanese / European / International
     "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Disney%2B%22+OR+%22Apple+TV%2B%22+OR+Crunchyroll+OR+Viki+OR+MUBI)+(Korean+OR+Japanese+OR+Spanish+OR+French+OR+European+OR+international)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-US&gl=US&ceid=US:en",
 )
 
@@ -4563,17 +4657,20 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
         return False, "No channel set"
     today = _ist_today()
     ym = today.strftime("%Y-%m")
+    existing = await get_monthly_report(ym)
     if not force:
         if not await is_autopost_enabled():
             return False, "Auto-post OFF"
         now_ts = int(time.time())
         last_scan = int((await get_bot_setting("last_monthly_ott_scan_at", "0")) or "0")
-        if now_ts - last_scan < 10800:  # 3-hour cooldown prevents 15s RSS/log spam
-            logger.debug("Monthly OTT list (%s): scan throttled (3h cooldown).", ym)
-            return False, "Throttled (3h cooldown)"
+        cooldown_sec = 3600 if not existing else 10800  # 1h while waiting for first release, 3h once pinned
+        if now_ts - last_scan < cooldown_sec:
+            logger.debug("Monthly OTT list (%s): scan throttled (%ss cooldown).", ym, cooldown_sec)
+            return False, f"Throttled ({cooldown_sec // 3600}h cooldown)"
         await set_bot_setting("last_monthly_ott_scan_at", str(now_ts))
 
-    # Worldwide RSS scan for VERIFIED confirmed/actually-released OTT movies inside current month (>= 2027-01-01)
+    # Worldwide Google News RSS scan for VERIFIED actually-released OTT movies inside current month (>= 2027-01-01)
+    # Checks each movie's real release year via headline / IMDb / OMDb before adding to the pinned table!
     try:
         async with aiohttp.ClientSession() as sess:
             for scan_url in _WORLDWIDE_OTT_SCAN_URLS:
@@ -4595,7 +4692,13 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                             if _extract_source_tier(src, lnk) not in ("official", "reliable"):
                                 continue
                             hl = _strip_source_suffix(unescape(raw_t))
-                            if _is_non_cinema_item(hl) or not _OTT_RELEASED_RE.search(hl):
+                            if _is_non_cinema_item(hl):
+                                continue
+                            if not (_OTT_RELEASED_RE.search(hl) or _OTT_TABLE_RELEASED_RE.search(hl)):
+                                continue
+                            if _OTT_TABLE_NOT_RELEASED_RE.search(hl):
+                                continue
+                            if not _matches_target_ott_month(hl, pd_iso, ym):
                                 continue
                             plat = _detect_platforms(hl)
                             ttl = _extract_movie_query(hl)
@@ -4604,8 +4707,10 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                             ek = _canonical_entity_key(ttl)
                             if not ek or not _is_safe_entity_for_registry_or_rss(ek):
                                 continue
+                            ver_yr = await _resolve_verified_ott_year(ttl, hl)
+                            display_ttl = _format_ott_title_with_year(ttl, ver_yr, max_len=28)
                             await record_verified_ott_release(
-                                ek, ym, ttl, plat,
+                                ek, ym, display_ttl, plat,
                                 ott_release_date=pd_iso, source_name=src, evidence_url=lnk, verified_status="RELEASED",
                             )
                 except Exception as inner_exc:
@@ -4618,7 +4723,6 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
         logger.info("Monthly OTT list (%s): no verified worldwide OTT releases yet.", ym)
         return False, f"No verified OTT releases for {ym}"
 
-    existing = await get_monthly_report(ym)
     saved_cnt = int((existing or {}).get("item_count") or 0)
     saved_mid = int((existing or {}).get("message_id") or 0)
     if not force and existing and saved_mid > 0 and len(releases) <= saved_cnt:
