@@ -1921,6 +1921,23 @@ async def get_regular_posts_for_month(chat_id: str | int, post_month: str) -> li
         return []
 
 
+async def get_old_regular_posts_before_month(chat_id: str | int, min_month: str) -> list[dict]:
+    """Return ONLY non-deleted regular news posts strictly older than min_month (e.g. '2027-01').
+    Preserves monthly reports, admin messages, and permanent posted_updates history."""
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT id, chat_id, message_id, update_key, post_month FROM channel_posts "
+                "WHERE chat_id=? AND post_month<? AND post_kind='regular' AND deleted_from_tg=0 "
+                "ORDER BY message_id ASC",
+                (str(chat_id), str(min_month)[:7]),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+    except Exception:
+        return []
+
+
 async def mark_channel_post_deleted(row_id: int) -> None:
     """Mark a channel_posts row deleted from Telegram while keeping permanent posted_updates forever."""
     try:
