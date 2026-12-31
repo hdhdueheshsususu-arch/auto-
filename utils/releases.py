@@ -1006,7 +1006,7 @@ _RELIABLE_SOURCE_RE = re.compile(
     r"\b("
     r"variety|deadline|hollywood\s+reporter|indiewire|screen\s+daily|collider|ign|empire|bbc|reuters|associated\s+press|"
     r"the\s+guardian|new\s+york\s+times|the\s+hindu|indian\s+express|times\s+of\s+india|hindustan\s+times|ndtv|"
-    r"film\s+companion|pinkvilla|bollywood\s+hungama|cinema\s+express|ottplay|mathrubhumi|manorama|onmanorama|"
+    r"film\s+companion|pinkvilla|bollywood\s+hungama|cinema\s+express|ottplay|binged|what's\s+on\s+netflix|whats-on-netflix|tudum|justwatch|mathrubhumi|manorama|onmanorama|"
     r"news18|mint|india\s+today|koimoi|sacnilk|galatta|123telugu|gulte|greatandhra|tmdb|official|"
     r"netflix|prime\s+video|amazon|jiohotstar|hotstar|disney|sonyliv|zee5|apple\s+tv|warner\s+bros|sony\s+pictures|"
     r"universal|paramount|a24|hombale|lyca|mythri|sun\s+pictures|dharma|yash\s+raj"
@@ -4597,7 +4597,85 @@ _WORLDWIDE_OTT_SCAN_URLS: tuple[str, ...] = (
     "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22+OR+%22now+available+on%22+OR+%22released+on+Netflix%22+OR+%22now+on+Apple+TV%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Apple+TV%2B%22+OR+%22Disney%2B%22+OR+Max+OR+Hulu+OR+%22Paramount%2B%22+OR+Peacock)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-US&gl=US&ceid=US:en",
     # 4. Korean / Japanese / European / International
     "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Disney%2B%22+OR+%22Apple+TV%2B%22+OR+Crunchyroll+OR+Viki+OR+MUBI)+(Korean+OR+Japanese+OR+Spanish+OR+French+OR+European+OR+international)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-US&gl=US&ceid=US:en",
+    # 5. Dedicated India OTT Outlets (OTTplay, Binged)
+    "https://news.google.com/rss/search?q=(site:ottplay.com+OR+site:binged.com)+(%22now+streaming%22+OR+%22streaming+on%22+OR+%22OTT+released%22+OR+%22out+now%22+OR+%22available+to+stream%22)+-game+-gaming+-GTA&hl=en-IN&gl=IN&ceid=IN:en",
+    # 6. Dedicated Global OTT Outlets (What's on Netflix, Tudum, Variety, Deadline)
+    "https://news.google.com/rss/search?q=(site:whats-on-netflix.com+OR+site:netflix.com/tudum+OR+site:variety.com+OR+site:deadline.com)+(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22+OR+%22released+on+Netflix%22+OR+%22now+available+on%22)+-game+-gaming+-GTA&hl=en-US&gl=US&ceid=US:en",
 )
+
+_TMDB_OTT_REGIONS: tuple[str, ...] = ("IN", "US", "GB", "KR", "JP")
+
+
+async def _scan_tmdb_monthly_ott_releases(
+    sess: aiohttp.ClientSession,
+    ym: str,
+    today: datetime.date,
+) -> int:
+    """When TMDB_API_KEY is configured, query verified worldwide streaming releases inside the
+    current month (with_watch_monetization_types=flatrate across IN, US, GB, KR, JP) and verify
+    the exact streaming provider via /movie/{id}/watch/providers."""
+    if not TMDB_API_KEY or today < _MIN_NEWS_DATE:
+        return 0
+    month_start = f"{ym}-01"
+    today_iso = today.isoformat()
+    added = 0
+    seen_ids: set[int] = set()
+    for reg in _TMDB_OTT_REGIONS:
+        disc_url = (
+            f"https://api.themoviedb.org/3/discover/movie?api_key={TMDB_API_KEY}"
+            f"&watch_region={reg}&with_watch_monetization_types=flatrate"
+            f"&primary_release_date.gte={month_start}&primary_release_date.lte={today_iso}"
+            f"&sort_by=popularity.desc&page=1"
+        )
+        try:
+            async with sess.get(disc_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    continue
+                data = await resp.json()
+            for mv in (data.get("results") or [])[:12]:
+                tid = int(mv.get("id") or 0)
+                if not tid or tid in seen_ids:
+                    continue
+                ttl = str(mv.get("title") or "").strip()
+                rel_dt = str(mv.get("release_date") or "").strip()
+                if not ttl or not rel_dt.startswith(ym):
+                    continue
+                if _is_non_cinema_item(ttl):
+                    continue
+                ek = _canonical_entity_key(ttl)
+                if not ek or not _is_safe_entity_for_registry_or_rss(ek):
+                    continue
+                # Fetch exact verified flatrate provider in this region
+                prov_url = f"https://api.themoviedb.org/3/movie/{tid}/watch/providers?api_key={TMDB_API_KEY}"
+                plat = ""
+                try:
+                    async with sess.get(prov_url, timeout=aiohttp.ClientTimeout(total=8)) as p_resp:
+                        if p_resp.status == 200:
+                            p_data = await p_resp.json()
+                            reg_info = (p_data.get("results") or {}).get(reg) or {}
+                            flat = reg_info.get("flatrate") or []
+                            if flat:
+                                raw_names = [str(x.get("provider_name") or "").strip() for x in flat[:3] if x.get("provider_name")]
+                                plat = _detect_platforms(" ".join(raw_names)) or (raw_names[0] if raw_names else "")
+                except Exception:
+                    plat = ""
+                if not plat:
+                    continue
+                seen_ids.add(tid)
+                yr_s = rel_dt[:4]
+                display_ttl = _format_ott_title_with_year(ttl, yr_s, max_len=28)
+                await record_verified_ott_release(
+                    ek, ym, display_ttl, plat,
+                    ott_release_date=rel_dt,
+                    og_language=str(mv.get("original_language") or "").upper(),
+                    source_name="TMDB",
+                    evidence_url=f"https://www.themoviedb.org/movie/{tid}",
+                    verified_status="RELEASED",
+                )
+                added += 1
+        except Exception as exc:
+            logger.debug("TMDB OTT scan (%s) skip: %s", reg, exc)
+    return added
 
 
 async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool, str]:
@@ -4669,10 +4747,10 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
             return False, f"Throttled ({cooldown_sec // 3600}h cooldown)"
         await set_bot_setting("last_monthly_ott_scan_at", str(now_ts))
 
-    # Worldwide Google News RSS scan for VERIFIED actually-released OTT movies inside current month (>= 2027-01-01)
-    # Checks each movie's real release year via headline / IMDb / OMDb before adding to the pinned table!
+    # Worldwide TMDB streaming + Google News RSS + Dedicated OTT outlets scan (all strictly verified >= 2027-01-01!)
     try:
         async with aiohttp.ClientSession() as sess:
+            await _scan_tmdb_monthly_ott_releases(sess, ym, today)
             for scan_url in _WORLDWIDE_OTT_SCAN_URLS:
                 try:
                     async with sess.get(scan_url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
