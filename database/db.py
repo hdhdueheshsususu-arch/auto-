@@ -706,6 +706,70 @@ async def init_db() -> None:
             )
             """
         )
+        # Tracks Telegram message IDs separately so monthly cleanup deletes ONLY regular bot news posts
+        # while permanent posted_updates history remains untouched forever!
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS channel_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                update_key TEXT DEFAULT '',
+                post_kind TEXT NOT NULL DEFAULT 'regular',
+                post_month TEXT NOT NULL,
+                deleted_from_tg INTEGER NOT NULL DEFAULT 0,
+                posted_at INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_channel_posts_month ON channel_posts(post_month, post_kind, deleted_from_tg)"
+        )
+        # Verified ACTUALLY-RELEASED OTT movies per month (never upcoming, never theatrical-only!)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS monthly_ott_releases (
+                entity_key TEXT NOT NULL,
+                release_month TEXT NOT NULL,
+                title TEXT NOT NULL,
+                og_language TEXT DEFAULT '',
+                ott_release_date TEXT DEFAULT '',
+                platform TEXT NOT NULL,
+                verified_status TEXT NOT NULL DEFAULT 'RELEASED',
+                source_name TEXT DEFAULT '',
+                evidence_url TEXT DEFAULT '',
+                recorded_at INTEGER NOT NULL,
+                PRIMARY KEY (entity_key, release_month)
+            )
+            """
+        )
+        # Permanent log of published & pinned monthly OTT reports (prevents duplicate reports)
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS monthly_reports (
+                report_month TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                item_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                posted_at INTEGER NOT NULL
+            )
+            """
+        )
+        # Audit log of automatic monthly Telegram cleanup runs
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cleanup_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cleanup_month TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                attempted INTEGER NOT NULL DEFAULT 0,
+                deleted_count INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                run_at INTEGER NOT NULL
+            )
+            """
+        )
         await db.commit()
 
     await init_mongo()
@@ -1814,3 +1878,161 @@ async def get_held_updates(limit: int = 25) -> list[dict]:
             return [dict(r) for r in await cur.fetchall()]
     except Exception:
         return []
+
+
+async def record_channel_post(
+    chat_id: str | int,
+    message_id: int,
+    update_key: str,
+    post_kind: str = "regular",
+    post_month: str = "",
+) -> None:
+    """Track Telegram message ID separately from permanent posted_updates duplicate history."""
+    if not message_id or message_id <= 0:
+        return
+    now = int(time.time())
+    pm = (post_month or "").strip() or time.strftime("%Y-%m", time.gmtime(now))
+    kind = "monthly_ott_report" if post_kind == "monthly_ott_report" else "regular"
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute(
+                "INSERT INTO channel_posts (chat_id, message_id, update_key, post_kind, post_month, deleted_from_tg, posted_at) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                (str(chat_id), int(message_id), str(update_key or "")[:120], kind, pm[:7], now),
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.debug("record_channel_post skip: %s", exc)
+
+
+async def get_regular_posts_for_month(chat_id: str | int, post_month: str) -> list[dict]:
+    """Return ONLY non-deleted regular news posts for a target month (never monthly reports or admin posts)."""
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT id, chat_id, message_id, update_key, post_month FROM channel_posts "
+                "WHERE chat_id=? AND post_month=? AND post_kind='regular' AND deleted_from_tg=0 "
+                "ORDER BY message_id ASC",
+                (str(chat_id), str(post_month)[:7]),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+    except Exception:
+        return []
+
+
+async def mark_channel_post_deleted(row_id: int) -> None:
+    """Mark a channel_posts row deleted from Telegram while keeping permanent posted_updates forever."""
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute("UPDATE channel_posts SET deleted_from_tg=1 WHERE id=?", (int(row_id),))
+            await db.commit()
+    except Exception as exc:
+        logger.debug("mark_channel_post_deleted skip: %s", exc)
+
+
+async def record_verified_ott_release(
+    entity_key: str,
+    release_month: str,
+    title: str,
+    platform: str,
+    ott_release_date: str = "",
+    og_language: str = "",
+    source_name: str = "",
+    evidence_url: str = "",
+    verified_status: str = "RELEASED",
+) -> None:
+    """Record a verified ACTUALLY-RELEASED OTT movie for month-end OTT reporting."""
+    ek = str(entity_key or "").strip().lower()[:120]
+    rm = str(release_month or "").strip()[:7]
+    plat = str(platform or "").strip()[:80]
+    ttl = str(title or "").strip()[:180]
+    if not ek or not rm or not plat or not ttl:
+        return
+    now = int(time.time())
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute(
+                "INSERT INTO monthly_ott_releases "
+                "(entity_key, release_month, title, og_language, ott_release_date, platform, verified_status, source_name, evidence_url, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(entity_key, release_month) DO UPDATE SET "
+                "platform=excluded.platform, ott_release_date=excluded.ott_release_date, "
+                "og_language=COALESCE(NULLIF(excluded.og_language, ''), monthly_ott_releases.og_language), "
+                "source_name=excluded.source_name, evidence_url=excluded.evidence_url, recorded_at=excluded.recorded_at",
+                (
+                    ek, rm, ttl, str(og_language or "")[:60], str(ott_release_date or "")[:40],
+                    plat, str(verified_status or "RELEASED")[:24], str(source_name or "")[:100],
+                    str(evidence_url or "")[:500], now,
+                ),
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.debug("record_verified_ott_release skip: %s", exc)
+
+
+async def get_verified_ott_releases_for_month(release_month: str) -> list[dict]:
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM monthly_ott_releases WHERE release_month=? ORDER BY ott_release_date ASC, title ASC",
+                (str(release_month)[:7],),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+    except Exception:
+        return []
+
+
+async def save_monthly_report(
+    report_month: str,
+    chat_id: str | int,
+    message_id: int,
+    item_count: int,
+    pinned: bool = False,
+) -> None:
+    now = int(time.time())
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute(
+                "INSERT INTO monthly_reports (report_month, chat_id, message_id, item_count, pinned, posted_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(report_month) DO UPDATE SET "
+                "chat_id=excluded.chat_id, message_id=excluded.message_id, item_count=excluded.item_count, "
+                "pinned=excluded.pinned, posted_at=excluded.posted_at",
+                (str(report_month)[:7], str(chat_id), int(message_id), int(item_count), 1 if pinned else 0, now),
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.debug("save_monthly_report skip: %s", exc)
+
+
+async def get_monthly_report(report_month: str) -> dict | None:
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM monthly_reports WHERE report_month=?", (str(report_month)[:7],))
+            row = await cur.fetchone()
+            return dict(row) if row is not None else None
+    except Exception:
+        return None
+
+
+async def record_cleanup_log(
+    cleanup_month: str,
+    chat_id: str | int,
+    attempted: int,
+    deleted_count: int,
+    failed_count: int,
+) -> None:
+    now = int(time.time())
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute(
+                "INSERT INTO cleanup_logs (cleanup_month, chat_id, attempted, deleted_count, failed_count, run_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (str(cleanup_month)[:7], str(chat_id), int(attempted), int(deleted_count), int(failed_count), now),
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.debug("record_cleanup_log skip: %s", exc)
