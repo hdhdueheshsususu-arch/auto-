@@ -68,6 +68,7 @@ except ImportError:
 try:
     from database.db import (
         get_monthly_report,
+        get_old_regular_posts_before_month,
         get_regular_posts_for_month,
         get_verified_ott_releases_for_month,
         mark_channel_post_deleted,
@@ -81,6 +82,9 @@ except ImportError:
         return None
 
     async def get_regular_posts_for_month(chat_id, post_month: str) -> list[dict]:  # type: ignore[misc]
+        return []
+
+    async def get_old_regular_posts_before_month(chat_id, min_month: str) -> list[dict]:  # type: ignore[misc]
         return []
 
     async def mark_channel_post_deleted(row_id: int) -> None:  # type: ignore[misc]
@@ -101,10 +105,10 @@ except ImportError:
     async def record_cleanup_log(cleanup_month: str, chat_id, attempted: int, deleted_count: int, failed_count: int) -> None:  # type: ignore[misc]
         return None
 
-# PERMANENT STRICT NEWS PUBLICATION DATE CUTOFF:
-# Accept ONLY news originally published on or after 31 December 2026 AND <= current IST date!
-_MIN_NEWS_DATE = datetime.date(2026, 12, 31)
-_MIN_RELEASE_DATE = datetime.date(2026, 12, 31)
+# PERMANENT STRICT NEWS & RELEASE DATE CUTOFF:
+# Accept ONLY updates & releases from 1 January 2027 (2027-01-01) onwards!
+_MIN_NEWS_DATE = datetime.date(2027, 1, 1)
+_MIN_RELEASE_DATE = datetime.date(2027, 1, 1)
 from utils.fonts import DIVIDER, fmt
 from utils.imdb import lookup_movie
 
@@ -1567,7 +1571,7 @@ def _parse_pub_date(pub_date_str: str) -> datetime.date | None:
 
 def _validate_news_pub_date(pub_date_str: str) -> tuple[bool, str, str]:
     """STRICT NEWS DATE CUTOFF:
-    - Minimum eligible original publication date: 2026-12-31 (_MIN_NEWS_DATE).
+    - Minimum eligible original publication date: 2027-01-01 (_MIN_NEWS_DATE).
     - Maximum eligible original publication date: dynamic _ist_today().
     - Unparseable / missing date => REJECT/HOLD (unverified_pub_date).
     Returns (allowed, reason, iso_date_str)."""
@@ -2105,8 +2109,8 @@ def verify_update_before_publish(
         v["is_pending"] = (v["global_state"] == "pending")
         v["category"] = _resolve_content_category(raw_cat, is_ott=is_ott_item, headline=headline)
 
-    # 8. STRICT RELEASE DATE FILTER: Minimum eligible release date is 31-12-2026 (_MIN_RELEASE_DATE) AND >= today (IST)
-    # 31-12-2026 => ALLOWED; 30-12-2026 or earlier => REJECTED; past date => NEVER Upcoming!
+    # 8. STRICT RELEASE DATE FILTER: Minimum eligible release date is 01-01-2027 (_MIN_RELEASE_DATE) AND >= today (IST)
+    # 01-01-2027 onwards => ALLOWED; 31-12-2026 or earlier => REJECTED; past date => NEVER Upcoming!
     eff_rel_check = str(v.get("release_date") or "")
     if _has_confirmed_date(eff_rel_check):
         d_obj, d_has_yr = _infer_date_with_year(eff_rel_check, headline)
@@ -2767,11 +2771,11 @@ async def _fetch_rss_updates(session: aiohttp.ClientSession, limit_per_feed: int
             release_date = _extract_release_date(headline)
             is_ott_hint = (category == "ott") or bool(platform) or bool(_OTT_CONFIRMED_RE.search(headline))
             if _is_already_released(headline, release_date, category=category, is_ott=is_ott_hint):
-                # Capture verified ACTUAL OTT releases into monthly_ott_releases for month-end reporting!
+                # Capture verified ACTUAL OTT releases into monthly_ott_releases for pinned New OTT Releases table!
                 if is_ott_hint and platform and _OTT_RELEASED_RE.search(headline) and _extract_source_tier(source_name, link) in ("official", "reliable"):
-                    ott_ttl = _extract_movie_query(headline) or headline[:80]
-                    ott_ek = _canonical_entity_key(ott_ttl)
-                    if ott_ek:
+                    ott_ttl = _extract_movie_query(headline)
+                    ott_ek = _canonical_entity_key(ott_ttl) if ott_ttl else ""
+                    if ott_ttl and ott_ek and _is_safe_entity_for_registry_or_rss(ott_ek):
                         try:
                             await record_verified_ott_release(
                                 ott_ek,
@@ -4428,29 +4432,7 @@ async def post_new_updates_to_channel(
     return posted, f"Posted {posted} fresh update(s) to {channel}"
 
 
-async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool, str]:
-    """On the 1st day of every month, delete ONLY the previous month's regular bot news posts
-    from Telegram while preserving ALL permanent database records (posted_updates, released_registry,
-    verification_history, monthly reports, and admin messages) forever."""
-    channel = await get_active_updates_channel()
-    if not channel:
-        return False, "No channel set"
-    today = _ist_today()
-    ym = today.strftime("%Y-%m")
-    if not force:
-        if today.day != 1:
-            return False, "Not 1st of month"
-        if (await get_bot_setting("last_monthly_cleanup_ym", "")).strip() == ym:
-            return False, "Already cleaned up this month"
-
-    # Compute previous calendar month YYYY-MM dynamically
-    first_of_this_month = datetime.date(today.year, today.month, 1)
-    prev_month_end = first_of_this_month - datetime.timedelta(days=1)
-    prev_ym = prev_month_end.strftime("%Y-%m")
-    target = _normalize_chat_target(channel)
-
-    rows = await get_regular_posts_for_month(target, prev_ym)
-    attempted = len(rows)
+async def _delete_tg_rows(bot: Bot, target: str | int, rows: list[dict]) -> tuple[int, int]:
     deleted_cnt = 0
     failed_cnt = 0
     for r in rows:
@@ -4470,13 +4452,98 @@ async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool,
             except Exception:
                 failed_cnt += 1
         except TelegramBadRequest as exc:
-            # Message already deleted manually by admin — mark clean without touching permanent history
             if "not found" in str(exc).lower() or "delete" in str(exc).lower():
                 await mark_channel_post_deleted(row_id)
             else:
                 failed_cnt += 1
         except Exception:
             failed_cnt += 1
+    return deleted_cnt, failed_cnt
+
+
+async def _unpin_old_report(bot: Bot, target: str | int, report_ym: str) -> None:
+    try:
+        old_rep = await get_monthly_report(report_ym)
+        if old_rep and int(old_rep.get("message_id") or 0) > 0 and old_rep.get("pinned"):
+            await bot.unpin_chat_message(chat_id=target, message_id=int(old_rep["message_id"]))
+    except Exception:
+        pass
+
+
+def _build_monthly_ott_table_text(month_label: str, releases: list[dict], updated_date: str) -> str:
+    """Format verified worldwide OTT releases in a clean aligned Movie | OTT Platform table."""
+    def _clip(val: str, width: int) -> str:
+        s = re.sub(r"\s+", " ", (val or "").strip())
+        return s if len(s) <= width else s[: width - 1].rstrip() + "…"
+
+    col_w = 24
+    table_lines = [
+        f"{'Movie':<{col_w}} OTT Platform",
+        f"{'-' * col_w} {'-' * 14}",
+    ]
+    for r in releases[:60]:
+        ttl = _clip(str(r.get("title") or "").strip(), col_w)
+        plat = _clip(str(r.get("platform") or "").strip(), 18)
+        if ttl and plat:
+            table_lines.append(f"{ttl:<{col_w}} {plat}")
+    table_txt = escape("\n".join(table_lines))
+    lines = [
+        f"<b>📺 New OTT Releases – {escape(month_label)}</b>",
+        DIVIDER,
+        f"<pre>{table_txt}</pre>",
+        f"<i>Updated: {escape(updated_date)} · Total: {len(releases[:60])} verified worldwide · {escape(BRAND_NAME)}</i>",
+    ]
+    return "\n".join(lines)[:4000]
+
+
+_WORLDWIDE_OTT_SCAN_URLS: tuple[str, ...] = (
+    # 1. India (Malayalam, Tamil, Telugu, Hindi, Kannada, Pan-India)
+    "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22OTT+released%22+OR+%22available+to+stream%22+OR+%22now+available+on%22)+(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+%22Sun+NXT%22+OR+ManoramaMAX+OR+%22Saina+Play%22)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en",
+    # 2. Global / Hollywood / US / UK
+    "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22+OR+%22now+available+on%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Apple+TV%2B%22+OR+%22Disney%2B%22+OR+Max+OR+Hulu+OR+%22Paramount%2B%22+OR+Peacock)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-US&gl=US&ceid=US:en",
+    # 3. Korean / Japanese / European / International
+    "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Disney%2B%22+OR+%22Apple+TV%2B%22+OR+Crunchyroll+OR+Viki+OR+MUBI)+(Korean+OR+Japanese+OR+Spanish+OR+French+OR+European+OR+international)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-US&gl=US&ceid=US:en",
+)
+
+
+async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool, str]:
+    """1) One-time automatic cleanup on redeploy when today >= 2027-01-01: remove ALL tracked
+    pre-2027 regular news posts from Telegram and unpin any old pre-2027 report.
+    2) On the 1st day of every month: delete previous month's regular bot news posts and unpin
+    previous month's pinned OTT list. Preserves permanent DB history & admin messages forever."""
+    channel = await get_active_updates_channel()
+    if not channel:
+        return False, "No channel set"
+    today = _ist_today()
+    ym = today.strftime("%Y-%m")
+    target = _normalize_chat_target(channel)
+
+    # One-time redeploy cleanup of ALL pre-2027-01 regular posts
+    if today >= _MIN_NEWS_DATE and (await get_bot_setting("cleanup_pre_2027_done", "")).strip() != "1":
+        old_rows = await get_old_regular_posts_before_month(target, "2027-01")
+        del_old, fail_old = await _delete_tg_rows(bot, target, old_rows)
+        await _unpin_old_report(bot, target, "2026-12")
+        await record_cleanup_log("pre-2027", target, len(old_rows), del_old, fail_old)
+        await set_bot_setting("cleanup_pre_2027_done", "1")
+        logger.info("Pre-2027 redeploy cleanup: attempted=%s deleted=%s failed=%s", len(old_rows), del_old, fail_old)
+        if today.day != 1 and not force:
+            return True, f"Pre-2027 cleanup done: deleted {del_old}/{len(old_rows)} (failed {fail_old})"
+
+    if not force:
+        if today.day != 1:
+            return False, "Not 1st of month"
+        if (await get_bot_setting("last_monthly_cleanup_ym", "")).strip() == ym:
+            return False, "Already cleaned up this month"
+
+    # Compute previous calendar month YYYY-MM dynamically
+    first_of_this_month = datetime.date(today.year, today.month, 1)
+    prev_month_end = first_of_this_month - datetime.timedelta(days=1)
+    prev_ym = prev_month_end.strftime("%Y-%m")
+
+    rows = await get_regular_posts_for_month(target, prev_ym)
+    attempted = len(rows)
+    deleted_cnt, failed_cnt = await _delete_tg_rows(bot, target, rows)
+    await _unpin_old_report(bot, target, prev_ym)
 
     await record_cleanup_log(prev_ym, target, attempted, deleted_cnt, failed_cnt)
     await set_bot_setting("last_monthly_cleanup_ym", ym)
@@ -4485,42 +4552,37 @@ async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool,
 
 
 async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tuple[bool, str]:
-    """At the end of every month, collect VERIFIED ACTUALLY-RELEASED OTT movies from that month,
-    publish a separate report card, automatically PIN it in the channel/group, and record its
-    message_id + month in monthly_reports. NEVER invents fake movies, platforms, or dates."""
+    """Maintain ONE live pinned 'New OTT Releases' (Movie | OTT Platform) table for the current
+    month from Day 1 through Month End:
+    - Scans verified worldwide actually-released OTT movies published >= 2027-01-01 inside this month.
+    - Posts & automatically PINS the table on the 1st (or immediately on redeploy when first verified release exists).
+    - Edits the SAME pinned message in place whenever newly-verified worldwide OTT releases arrive.
+    - NEVER invents fake movies, platforms, or dates."""
     channel = await get_active_updates_channel()
     if not channel:
         return False, "No channel set"
     today = _ist_today()
     ym = today.strftime("%Y-%m")
-    last_day = calendar.monthrange(today.year, today.month)[1]
     if not force:
         if not await is_autopost_enabled():
             return False, "Auto-post OFF"
-        if today.day != last_day:
-            return False, "Not end of month"
-        if await get_monthly_report(ym):
-            return False, "Monthly OTT report already posted"
-
-    # Gather verified actual OTT releases stored during this month
-    releases = await get_verified_ott_releases_for_month(ym)
-    if not releases:
-        # Throttle live RSS scans to once every 6 hours (21600s) when empty to prevent 15s scheduler log spam
         now_ts = int(time.time())
-        if not force:
-            last_scan = int((await get_bot_setting("last_monthly_ott_scan_at", "0")) or "0")
-            if now_ts - last_scan < 21600:
-                logger.debug("Monthly OTT report (%s): live scan throttled (6h cooldown).", ym)
-                return False, "Throttled (6h cooldown)"
+        last_scan = int((await get_bot_setting("last_monthly_ott_scan_at", "0")) or "0")
+        if now_ts - last_scan < 10800:  # 3-hour cooldown prevents 15s RSS/log spam
+            logger.debug("Monthly OTT list (%s): scan throttled (3h cooldown).", ym)
+            return False, "Throttled (3h cooldown)"
         await set_bot_setting("last_monthly_ott_scan_at", str(now_ts))
-        # Also run one live RSS scan for verified OTT_RELEASED items published inside this month (>= 2026-12-31)
-        try:
-            async with aiohttp.ClientSession() as sess:
-                scan_url = "https://news.google.com/rss/search?q=(%22now+streaming%22+OR+%22streaming+now%22+OR+%22OTT+released%22+OR+%22available+to+stream%22)+(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+%22Apple+TV%22)+-game+-gaming+-GTA+-PS5+-Xbox&hl=en-IN&gl=IN&ceid=IN:en"
-                async with sess.get(scan_url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    if resp.status == 200:
+
+    # Worldwide RSS scan for VERIFIED confirmed/actually-released OTT movies inside current month (>= 2027-01-01)
+    try:
+        async with aiohttp.ClientSession() as sess:
+            for scan_url in _WORLDWIDE_OTT_SCAN_URLS:
+                try:
+                    async with sess.get(scan_url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                        if resp.status != 200:
+                            continue
                         root = ET.fromstring(await resp.read())
-                        for item in root.findall(".//item")[:20]:
+                        for item in root.findall(".//item")[:25]:
                             raw_t = (item.findtext("title") or "").strip()
                             lnk = (item.findtext("link") or "").strip()
                             pdt = (item.findtext("pubDate") or "").strip()
@@ -4540,45 +4602,47 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                             if not plat or not ttl:
                                 continue
                             ek = _canonical_entity_key(ttl)
-                            if not ek:
+                            if not ek or not _is_safe_entity_for_registry_or_rss(ek):
                                 continue
                             await record_verified_ott_release(
                                 ek, ym, ttl, plat,
                                 ott_release_date=pd_iso, source_name=src, evidence_url=lnk, verified_status="RELEASED",
                             )
-            releases = await get_verified_ott_releases_for_month(ym)
-        except Exception as exc:
-            logger.debug("Monthly OTT live scan skip: %s", exc)
+                except Exception as inner_exc:
+                    logger.debug("Worldwide OTT feed skip: %s", inner_exc)
+    except Exception as exc:
+        logger.debug("Monthly OTT live scan skip: %s", exc)
 
+    releases = await get_verified_ott_releases_for_month(ym)
     if not releases:
-        logger.info("Monthly OTT report (%s): no verified actual OTT releases recorded.", ym)
+        logger.info("Monthly OTT list (%s): no verified worldwide OTT releases yet.", ym)
         return False, f"No verified OTT releases for {ym}"
 
-    month_label = today.strftime("%B %Y").upper()
-    lines = [
-        f"<b>📺 {fmt(f'MONTHLY OTT RELEASES – {month_label}')}</b>",
-        DIVIDER,
-    ]
-    for idx, r in enumerate(releases[:40], start=1):
-        ttl = escape(str(r.get("title") or "").strip())
-        plat = escape(str(r.get("platform") or "").strip())
-        lang = str(r.get("og_language") or "").strip()
-        dt = str(r.get("ott_release_date") or "").strip()
-        src = str(r.get("source_name") or "").strip()
-        lines.append(f"<b>{idx}. {ttl}</b> – {plat}")
-        meta = []
-        if lang:
-            meta.append(escape(lang))
-        if dt:
-            meta.append(f"Released: {escape(dt)}")
-        if src:
-            meta.append(f"Source: {escape(src)}")
-        if meta:
-            lines.append(f"   <i>{' · '.join(meta)}</i>")
-    lines.append(f"\n<i>— {escape(BRAND_NAME)} · @{escape(BOT_USERNAME or 'multivoxbot')}</i>")
-    text = "\n".join(lines)[:4000]
+    existing = await get_monthly_report(ym)
+    saved_cnt = int((existing or {}).get("item_count") or 0)
+    saved_mid = int((existing or {}).get("message_id") or 0)
+    if not force and existing and saved_mid > 0 and len(releases) <= saved_cnt:
+        return False, f"Monthly OTT list ({ym}) already up to date ({saved_cnt})"
 
+    month_label = today.strftime("%B %Y").upper()
+    text = _build_monthly_ott_table_text(month_label, releases, today.isoformat())
     target = _normalize_chat_target(channel)
+
+    # Edit existing pinned message in place when new verified OTT releases arrive during the month
+    if existing and saved_mid > 0:
+        try:
+            await bot.edit_message_text(chat_id=target, message_id=saved_mid, text=text, disable_web_page_preview=True)
+            await save_monthly_report(ym, target, saved_mid, len(releases), pinned=bool(existing.get("pinned")))
+            logger.info("Monthly OTT list (%s) updated in place: count=%s mid=%s", ym, len(releases), saved_mid)
+            return True, f"Updated pinned New OTT Releases ({month_label}): {len(releases)} verified"
+        except TelegramBadRequest as edit_exc:
+            if "not modified" in str(edit_exc).lower():
+                await save_monthly_report(ym, target, saved_mid, len(releases), pinned=bool(existing.get("pinned")))
+                return False, f"Monthly OTT list ({ym}) unchanged"
+            logger.info("Existing pinned OTT message gone (%s), posting fresh...", edit_exc)
+        except Exception as edit_exc:
+            logger.warning("Monthly OTT list edit failed: %s", edit_exc)
+
     try:
         sent = await bot.send_message(chat_id=target, text=text, disable_web_page_preview=True)
         mid = int(getattr(sent, "message_id", 0) or 0)
@@ -4588,13 +4652,13 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                 await bot.pin_chat_message(chat_id=target, message_id=mid, disable_notification=True)
                 pinned_ok = True
             except Exception as pin_exc:
-                logger.warning("Pin monthly OTT report failed (%s): %s", target, pin_exc)
+                logger.warning("Pin monthly OTT list failed (%s): %s", target, pin_exc)
             await record_channel_post(target, mid, f"monthly_ott_{ym}", post_kind="monthly_ott_report", post_month=ym)
             await save_monthly_report(ym, target, mid, len(releases), pinned=pinned_ok)
-        logger.info("Monthly OTT report (%s) posted: count=%s pinned=%s", ym, len(releases), pinned_ok)
-        return True, f"Monthly OTT report for {month_label} posted ({len(releases)} movies, pinned={pinned_ok})"
+        logger.info("Monthly OTT list (%s) posted: count=%s pinned=%s", ym, len(releases), pinned_ok)
+        return True, f"New OTT Releases ({month_label}) posted ({len(releases)} verified, pinned={pinned_ok})"
     except Exception as exc:
-        logger.warning("Monthly OTT report send failed: %s", exc)
+        logger.warning("Monthly OTT list send failed: %s", exc)
         return False, f"Failed: {exc}"
 
 
