@@ -4562,30 +4562,263 @@ def _matches_target_ott_month(headline: str, pub_iso: str, target_ym: str) -> bo
     return True
 
 
+_OTT_PRIORITY_PLATFORMS: tuple[str, ...] = (
+    "netflix", "prime video", "jiohotstar", "hotstar", "disney+", "apple tv+",
+    "sonyliv", "zee5", "sun nxt", "manoramamax", "aha", "saina play",
+    "max", "hulu", "paramount+", "peacock", "crunchyroll", "lionsgate play",
+    "hoichoi", "mubi", "viki", "u-next", "wavve", "watcha",
+)
+
+
+def _format_ott_short_date(iso_date: str) -> str:
+    """Format YYYY-MM-DD as DD/MM for compact mobile-friendly pinned table."""
+    m = re.match(r"^(20\d{2})-(\d{2})-(\d{2})", str(iso_date or "").strip())
+    if m:
+        return f"{m.group(3)}/{m.group(2)}"
+    return "--/--"
+
+
+def _ott_platform_rank(platform: str) -> int:
+    pl = (platform or "").strip().lower()
+    for idx, key in enumerate(_OTT_PRIORITY_PLATFORMS):
+        if key in pl:
+            return idx
+    return len(_OTT_PRIORITY_PLATFORMS)
+
+
 def _build_monthly_ott_table_text(month_label: str, releases: list[dict], updated_date: str) -> str:
-    """Format verified worldwide OTT releases in a clean aligned Movie (Year) | OTT Platform table."""
+    """Format verified worldwide OTT releases in a clean chronological Date | Movie (Year) | Platform table."""
     def _clip(val: str, width: int) -> str:
         s = re.sub(r"\s+", " ", (val or "").strip())
         return s if len(s) <= width else s[: width - 1].rstrip() + "…"
 
-    col_w = 28
-    table_lines = [
-        f"{'Movie (Year)':<{col_w}} OTT Platform",
-        f"{'-' * col_w} {'-' * 14}",
-    ]
-    for r in releases[:55]:
-        ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=col_w)
-        plat = _clip(str(r.get("platform") or "").strip(), 16)
+    total_all = len(releases)
+    # If total releases exceed Telegram's single-message budget, prioritize major worldwide/Indian platforms
+    max_rows = 60
+    selected = list(releases)
+    if len(selected) > max_rows:
+        selected.sort(
+            key=lambda r: (
+                _ott_platform_rank(str(r.get("platform") or "")),
+                -int(re.sub(r"\D", "", str(r.get("ott_release_date") or "")[:10]) or 0),
+                str(r.get("title") or "").lower(),
+            )
+        )
+        selected = selected[:max_rows]
+    # Always render chronologically by exact release date (Date ASC, Title ASC)
+    selected.sort(key=lambda r: (str(r.get("ott_release_date") or ""), str(r.get("title") or "").lower()))
+
+    dt_w, mv_w, pl_w = 5, 24, 11
+    header = f"{'Date':<{dt_w}} {'Movie (Year)':<{mv_w}} {'Platform':<{pl_w}}"
+    sep = f"{'-' * dt_w} {'-' * mv_w} {'-' * pl_w}"
+    table_lines = [header, sep]
+    for r in selected:
+        dt_s = _format_ott_short_date(str(r.get("ott_release_date") or ""))
+        ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=mv_w)
+        plat = _clip(str(r.get("platform") or "").strip(), pl_w + 2)
         if ttl and plat:
-            table_lines.append(f"{ttl:<{col_w}} {plat}")
+            table_lines.append(f"{dt_s:<{dt_w}} {ttl:<{mv_w}} {plat}")
     table_txt = escape("\n".join(table_lines))
+    shown_cnt = len(table_lines) - 2
+    if total_all > shown_cnt:
+        foot = f"<i>Showing {shown_cnt} of {total_all} verified worldwide · Updated: {escape(updated_date)} · {escape(BRAND_NAME)}</i>"
+    else:
+        foot = f"<i>Total: {total_all} verified worldwide · Updated: {escape(updated_date)} · {escape(BRAND_NAME)}</i>"
     lines = [
         f"<b>📺 New OTT Releases – {escape(month_label)}</b>",
         DIVIDER,
         f"<pre>{table_txt}</pre>",
-        f"<i>Updated: {escape(updated_date)} · Total: {len(releases[:55])} verified worldwide · {escape(BRAND_NAME)}</i>",
+        foot,
     ]
-    return "\n".join(lines)[:4000]
+    msg = "\n".join(lines)
+    # Hard safety guard under Telegram 4096-char HTML limit
+    while len(msg) > 3950 and len(table_lines) > 3:
+        table_lines.pop()
+        shown_cnt = len(table_lines) - 2
+        table_txt = escape("\n".join(table_lines))
+        foot = f"<i>Showing {shown_cnt} of {total_all} verified worldwide · Updated: {escape(updated_date)} · {escape(BRAND_NAME)}</i>"
+        msg = "\n".join([f"<b>📺 New OTT Releases – {escape(month_label)}</b>", DIVIDER, f"<pre>{table_txt}</pre>", foot])
+    return msg
+
+
+_JUSTWATCH_GRAPHQL_URL = "https://apis.justwatch.com/graphql"
+# Verified live JustWatch FLATRATE package shortNames per region (IN first so Indian catalog labels win on dedup)
+_JUSTWATCH_REGION_PACKAGES: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    ("IN", (
+        ("nfx", "Netflix"),
+        ("prv", "Prime Video"),
+        ("jhs", "JioHotstar"),
+        ("atp", "Apple TV+"),
+        ("zee", "ZEE5"),
+        ("snl", "SonyLIV"),
+        ("snx", "Sun NXT"),
+        ("mrx", "ManoramaMAX"),
+        ("aha", "Aha"),
+        ("lgp", "Lionsgate Play"),
+        ("cru", "Crunchyroll"),
+        ("hoc", "Hoichoi"),
+        ("mbi", "MUBI"),
+    )),
+    ("US", (
+        ("nfx", "Netflix"),
+        ("amp", "Prime Video"),
+        ("dnp", "Disney+"),
+        ("hlu", "Hulu"),
+        ("atp", "Apple TV+"),
+        ("mxx", "Max"),
+        ("ppp", "Paramount+"),
+        ("pct", "Peacock"),
+        ("mbi", "MUBI"),
+    )),
+    ("GB", (
+        ("nfx", "Netflix"),
+        ("amp", "Prime Video"),
+        ("dnp", "Disney+"),
+        ("atp", "Apple TV+"),
+        ("pmp", "Paramount+"),
+        ("mbi", "MUBI"),
+    )),
+    ("KR", (
+        ("nfx", "Netflix"),
+        ("dnp", "Disney+"),
+        ("prv", "Prime Video"),
+        ("atp", "Apple TV+"),
+        ("wav", "wavve"),
+        ("wac", "Watcha"),
+    )),
+    ("JP", (
+        ("nfx", "Netflix"),
+        ("amp", "Prime Video"),
+        ("dnp", "Disney+"),
+        ("atp", "Apple TV+"),
+        ("hlu", "Hulu"),
+        ("unx", "U-NEXT"),
+    )),
+)
+
+_JUSTWATCH_NEW_TITLES_QUERY = """
+query GetNewMovies($country: Country!, $date: Date!, $package: String!, $first: Int!, $language: Language!, $filter: TitleFilter) {
+  newTitles(country: $country, date: $date, package: $package, first: $first, filter: $filter) {
+    edges {
+      node {
+        id
+        objectType
+        content(country: $country, language: $language) {
+          title
+          originalReleaseYear
+          fullPath
+        }
+      }
+    }
+  }
+}
+"""
+
+
+async def _scan_justwatch_monthly_ott_releases(
+    sess: aiohttp.ClientSession,
+    ym: str,
+    today: datetime.date,
+    full_month: bool = False,
+) -> int:
+    """100% keyless worldwide OTT release scanner powered by JustWatch's public GraphQL endpoint.
+    Queries exact day-by-day FLATRATE movie drops inside the current month (>= 2027-01-01) across
+    IN, US, GB, KR, and JP with recent releaseYear filter to exclude old catalog re-uploads."""
+    if today < _MIN_NEWS_DATE:
+        return 0
+    month_start = datetime.date(today.year, today.month, 1)
+    if month_start < _MIN_NEWS_DATE:
+        month_start = _MIN_NEWS_DATE
+    # Backfill entire month once per month; subsequent rescans check last 4 days for speed & politeness
+    start_day = month_start if full_month else max(month_start, today - datetime.timedelta(days=3))
+    dates: list[str] = []
+    cur = start_day
+    while cur <= today:
+        dates.append(cur.isoformat())
+        cur += datetime.timedelta(days=1)
+    if not dates:
+        return 0
+
+    min_release_year = max(2025, today.year - 2)
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+    }
+    added = 0
+    seen_ek: set[str] = set()
+    rate_limited = False
+    for reg, pkgs in _JUSTWATCH_REGION_PACKAGES:
+        if rate_limited:
+            break
+        for d_iso in dates:
+            if rate_limited:
+                break
+            for pkg_code, plat_label in pkgs:
+                # Cap MUBI bulk monthly catalog drops so major global/Indian movies stay visible
+                limit_n = 5 if pkg_code == "mbi" else 10
+                payload = {
+                    "query": _JUSTWATCH_NEW_TITLES_QUERY,
+                    "variables": {
+                        "country": reg,
+                        "date": d_iso,
+                        "package": pkg_code,
+                        "first": limit_n,
+                        "language": "en",
+                        "filter": {
+                            "objectTypes": ["MOVIE"],
+                            "monetizationTypes": ["FLATRATE"],
+                            "releaseYear": {"min": min_release_year},
+                        },
+                    },
+                }
+                try:
+                    async with sess.post(
+                        _JUSTWATCH_GRAPHQL_URL,
+                        json=payload,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=10),
+                    ) as resp:
+                        if resp.status == 429:
+                            logger.debug("JustWatch rate limited (429), stopping scan gracefully.")
+                            rate_limited = True
+                            break
+                        if resp.status != 200:
+                            continue
+                        data = await resp.json()
+                    if data.get("errors"):
+                        continue
+                    edges = ((data.get("data") or {}).get("newTitles") or {}).get("edges") or []
+                    for edge in edges:
+                        node = (edge or {}).get("node") or {}
+                        ct = node.get("content") or {}
+                        ttl = str(ct.get("title") or "").strip()
+                        ry = str(ct.get("originalReleaseYear") or "").strip()
+                        fp = str(ct.get("fullPath") or "").strip()
+                        if not ttl or _is_non_cinema_item(ttl):
+                            continue
+                        if ry and not re.fullmatch(r"(?:19|20)\d{2}", ry):
+                            ry = ""
+                        if ry and int(ry) < min_release_year:
+                            continue
+                        ek = _canonical_entity_key(ttl)
+                        if not ek or not _is_safe_entity_for_registry_or_rss(ek) or ek in seen_ek:
+                            continue
+                        seen_ek.add(ek)
+                        display_ttl = _format_ott_title_with_year(ttl, ry, max_len=24)
+                        ev_url = f"https://www.justwatch.com{fp}" if fp.startswith("/") else ""
+                        await record_verified_ott_release(
+                            ek, ym, display_ttl, plat_label,
+                            ott_release_date=d_iso,
+                            source_name=f"JustWatch ({reg})",
+                            evidence_url=ev_url,
+                            verified_status="RELEASED",
+                        )
+                        added += 1
+                except Exception as exc:
+                    logger.debug("JustWatch scan skip (%s/%s/%s): %s", reg, d_iso, pkg_code, exc)
+    logger.info("JustWatch keyless OTT scan (%s, %s days): recorded=%s", ym, len(dates), added)
+    return added
+
 
 
 _WORLDWIDE_OTT_SCAN_URLS: tuple[str, ...] = (
@@ -4747,9 +4980,14 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
             return False, f"Throttled ({cooldown_sec // 3600}h cooldown)"
         await set_bot_setting("last_monthly_ott_scan_at", str(now_ts))
 
-    # Worldwide TMDB streaming + Google News RSS + Dedicated OTT outlets scan (all strictly verified >= 2027-01-01!)
+    # Worldwide keyless JustWatch + optional TMDB + Google News RSS & Dedicated OTT outlets scan (all strictly >= 2027-01-01!)
     try:
+        jw_backfill_ym = (await get_bot_setting("last_jw_backfill_ym", "")).strip()
+        need_jw_full = (jw_backfill_ym != ym) or force
         async with aiohttp.ClientSession() as sess:
+            await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=need_jw_full)
+            if need_jw_full:
+                await set_bot_setting("last_jw_backfill_ym", ym)
             await _scan_tmdb_monthly_ott_releases(sess, ym, today)
             for scan_url in _WORLDWIDE_OTT_SCAN_URLS:
                 try:
@@ -4786,7 +5024,7 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                             if not ek or not _is_safe_entity_for_registry_or_rss(ek):
                                 continue
                             ver_yr = await _resolve_verified_ott_year(ttl, hl)
-                            display_ttl = _format_ott_title_with_year(ttl, ver_yr, max_len=28)
+                            display_ttl = _format_ott_title_with_year(ttl, ver_yr, max_len=24)
                             await record_verified_ott_release(
                                 ek, ym, display_ttl, plat,
                                 ott_release_date=pd_iso, source_name=src, evidence_url=lnk, verified_status="RELEASED",
@@ -4801,13 +5039,14 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
         logger.info("Monthly OTT list (%s): no verified worldwide OTT releases yet.", ym)
         return False, f"No verified OTT releases for {ym}"
 
-    saved_cnt = int((existing or {}).get("item_count") or 0)
-    saved_mid = int((existing or {}).get("message_id") or 0)
-    if not force and existing and saved_mid > 0 and len(releases) <= saved_cnt:
-        return False, f"Monthly OTT list ({ym}) already up to date ({saved_cnt})"
-
     month_label = today.strftime("%B %Y").upper()
     text = _build_monthly_ott_table_text(month_label, releases, today.isoformat())
+    sig = f"{ym}:{len(releases)}:" + hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:12]
+    last_sig = (await get_bot_setting("last_monthly_ott_sig", "")).strip()
+    saved_mid = int((existing or {}).get("message_id") or 0)
+    if not force and existing and saved_mid > 0 and sig == last_sig:
+        return False, f"Monthly OTT list ({ym}) already up to date ({len(releases)})"
+
     target = _normalize_chat_target(channel)
 
     # Edit existing pinned message in place when new verified OTT releases arrive during the month
@@ -4815,11 +5054,13 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
         try:
             await bot.edit_message_text(chat_id=target, message_id=saved_mid, text=text, disable_web_page_preview=True)
             await save_monthly_report(ym, target, saved_mid, len(releases), pinned=bool(existing.get("pinned")))
+            await set_bot_setting("last_monthly_ott_sig", sig)
             logger.info("Monthly OTT list (%s) updated in place: count=%s mid=%s", ym, len(releases), saved_mid)
             return True, f"Updated pinned New OTT Releases ({month_label}): {len(releases)} verified"
         except TelegramBadRequest as edit_exc:
             if "not modified" in str(edit_exc).lower():
                 await save_monthly_report(ym, target, saved_mid, len(releases), pinned=bool(existing.get("pinned")))
+                await set_bot_setting("last_monthly_ott_sig", sig)
                 return False, f"Monthly OTT list ({ym}) unchanged"
             logger.info("Existing pinned OTT message gone (%s), posting fresh...", edit_exc)
         except Exception as edit_exc:
@@ -4837,6 +5078,7 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                 logger.warning("Pin monthly OTT list failed (%s): %s", target, pin_exc)
             await record_channel_post(target, mid, f"monthly_ott_{ym}", post_kind="monthly_ott_report", post_month=ym)
             await save_monthly_report(ym, target, mid, len(releases), pinned=pinned_ok)
+            await set_bot_setting("last_monthly_ott_sig", sig)
         logger.info("Monthly OTT list (%s) posted: count=%s pinned=%s", ym, len(releases), pinned_ok)
         return True, f"New OTT Releases ({month_label}) posted ({len(releases)} verified, pinned={pinned_ok})"
     except Exception as exc:
