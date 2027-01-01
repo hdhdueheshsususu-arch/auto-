@@ -4816,51 +4816,53 @@ def _build_monthly_ott_pages(month_label: str, releases: list[dict], updated_dat
             )
         )
 
-    heading_title = f"✅ Final OTT Releases – {escape(month_label)}" if is_final else f"📺 New OTT Releases – {escape(month_label)}"
-    # Build ordered section blocks
+    heading_title = f"✅ Final OTT Releases – {month_label}" if is_final else f"📺 New OTT Releases – {month_label}"
+    # Build ordered section blocks (pure monospace lines for crisp <pre> rendering in Telegram)
     section_blocks: list[list[str]] = []
     for key, heading in _OTT_LANG_SECTIONS:
         items = buckets[key]
-        blk = [f"<b>{heading} ({len(items)})</b>"]
+        blk = [f"{heading} ({len(items)})"]
         if not items:
-            blk.append("<i>• Waiting for verified releases…</i>")
+            blk.append("• Waiting for verified releases…")
         else:
             for r in items:
                 dt_s = _format_ott_short_date(str(r.get("ott_release_date") or ""))
                 ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=28)
                 plat = str(r.get("platform") or "").strip()
                 badge = _ott_type_badge_from_source(str(r.get("source_name") or ""))
-                blk.append(f"• {dt_s} · {escape(ttl)} — <b>{escape(plat)}</b>{badge}")
+                blk.append(f"• {dt_s} | {ttl} - {plat}{badge}")
         blk.append("")
         section_blocks.append(blk)
 
     header_lines = [
-        f"<b>{heading_title}</b>",
-        "<i>[T→OTT] Theatrical→OTT · [Direct] Direct OTT · [Series] Web/TV</i>",
+        heading_title,
+        "[T→OTT] Theatrical→OTT · [Direct] Direct OTT · [Series] Web/TV",
         DIVIDER,
     ]
-    footer_base = f"<i>Total: {total_all} verified worldwide · Updated: {escape(updated_date)} · {escape(BRAND_NAME)}</i>"
+    footer_base = f"Total: {total_all} verified worldwide · Updated: {updated_date} · {BRAND_NAME}"
+
+    def _wrap_pre(lines: list[str]) -> str:
+        # Telegram HTML <pre> renders the entire pinned list cleanly in monospace
+        return "<pre>" + escape("\n".join(lines)) + "</pre>"
 
     pages: list[str] = []
     cur_lines: list[str] = list(header_lines)
     max_chunk = 3850
     for blk in section_blocks:
-        blk_txt = "\n".join(blk)
-        cur_txt = "\n".join(cur_lines)
-        if len(cur_txt) + len(blk_txt) + 120 <= max_chunk:
+        if len(_wrap_pre(cur_lines + blk + [footer_base])) <= max_chunk:
             cur_lines.extend(blk)
             continue
         # Line-by-line split when a single section is very long
         for idx, ln in enumerate(blk):
-            if len("\n".join(cur_lines)) + len(ln) + 120 > max_chunk and len(cur_lines) > 3:
-                pages.append("\n".join(cur_lines))
-                cur_lines = [f"<b>{heading_title} (Cont.)</b>", DIVIDER]
-                if idx > 0 and blk[0].startswith("<b>") and not ln.startswith("<b>"):
+            if len(_wrap_pre(cur_lines + [ln])) > max_chunk and len(cur_lines) > 3:
+                pages.append(_wrap_pre(cur_lines))
+                cur_lines = [f"{heading_title} (Cont.)", DIVIDER]
+                if idx > 0 and ln.startswith("•"):
                     cur_lines.append(blk[0])
             cur_lines.append(ln)
     if cur_lines:
         cur_lines.append(footer_base)
-        pages.append("\n".join(cur_lines))
+        pages.append(_wrap_pre(cur_lines))
     return pages[:3]  # Safety cap: at most 3 linked messages
 
 
@@ -5308,10 +5310,10 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
             return False, "Auto-post OFF"
         now_ts = int(time.time())
         last_scan = int((await get_bot_setting("last_monthly_ott_scan_at", "0")) or "0")
-        cooldown_sec = 3600 if not existing else 10800  # 1h while waiting for first release, 3h once pinned
+        cooldown_sec = 60  # Check every 1 minute and live-edit the pinned OTT post whenever new releases appear
         if _OTT_BOOT_SCAN_DONE and (now_ts - last_scan < cooldown_sec):
             logger.debug("Monthly OTT list (%s): scan throttled (%ss cooldown).", ym, cooldown_sec)
-            return False, f"Throttled ({cooldown_sec // 3600}h cooldown)"
+            return False, f"Throttled ({cooldown_sec}s cooldown)"
         if not _OTT_BOOT_SCAN_DONE:
             logger.info("Monthly OTT list (%s): running immediate startup scan for %s...", ym, channel)
         await set_bot_setting("last_monthly_ott_scan_at", str(now_ts))
@@ -5320,11 +5322,17 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
     # Worldwide keyless JustWatch + optional TMDB + Google News RSS & Dedicated OTT outlets scan (all strictly >= 2027-01-01!)
     try:
         jw_backfill_ym = (await get_bot_setting("last_jw_backfill_ym", "")).strip()
-        need_jw_full = (jw_backfill_ym != f"{ym}:v5") or force or (not existing)
+        need_jw_full = (jw_backfill_ym != f"{ym}:v6") or force or (not existing)
+        now_jw = int(time.time())
+        last_jw = int((await get_bot_setting("last_jw_scan_at", "0")) or "0")
+        # Poll fast RSS feeds + DB every 60s; poll JustWatch GraphQL every 180s (or immediately on boot/force) to avoid HTTP 429
+        run_jw_now = need_jw_full or (now_jw - last_jw >= 180)
         async with aiohttp.ClientSession() as sess:
-            await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=need_jw_full)
-            if need_jw_full:
-                await set_bot_setting("last_jw_backfill_ym", f"{ym}:v5")
+            if run_jw_now:
+                await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=need_jw_full)
+                await set_bot_setting("last_jw_scan_at", str(now_jw))
+                if need_jw_full:
+                    await set_bot_setting("last_jw_backfill_ym", f"{ym}:v6")
             await _scan_tmdb_monthly_ott_releases(sess, ym, today)
             # Build lookup of already-recorded releases this month so RSS can enrich missing language tags cleanly
             existing_rows = await get_verified_ott_releases_for_month(ym)
