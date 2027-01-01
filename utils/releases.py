@@ -4488,7 +4488,7 @@ _OTT_TABLE_NOT_RELEASED_RE = re.compile(
 
 
 def _format_ott_title_with_year(title: str, year: str = "", max_len: int = 28) -> str:
-    """Keep verified (YYYY) year always visible at the end even when long titles are clipped."""
+    """Keep verified (YYYY) year and trailing S<num> season tag always visible even when long titles are clipped."""
     clean_t = re.sub(r"\s+", " ", (title or "").strip())
     # If title already ends with (YYYY), separate it cleanly first
     m_yr = re.search(r"\s*\(((?:19|20)\d{2})\)\s*$", clean_t)
@@ -4496,9 +4496,18 @@ def _format_ott_title_with_year(title: str, year: str = "", max_len: int = 28) -
         clean_t = clean_t[: m_yr.start()].strip()
         if not year:
             year = m_yr.group(1)
+    # Preserve trailing season marker (e.g. 'S1', 'S12') so series badges stay readable
+    season_tag = ""
+    m_sn = re.search(r"\s+(S\d{1,2})\s*$", clean_t)
+    if m_sn:
+        season_tag = f" {m_sn.group(1)}"
+        clean_t = clean_t[: m_sn.start()].strip()
     yr_s = str(year or "").strip()
-    if re.fullmatch(r"(?:19|20)\d{2}", yr_s):
-        suffix = f" ({yr_s})"
+    yr_suffix = ""
+    if re.fullmatch(r"(?:19|20)\d{2}", yr_s) and not clean_t.endswith(f" {yr_s}") and clean_t != yr_s:
+        yr_suffix = f" ({yr_s})"
+    suffix = f"{season_tag}{yr_suffix}"
+    if suffix:
         keep = max(6, max_len - len(suffix))
         base = clean_t if len(clean_t) <= keep else clean_t[: keep - 1].rstrip() + "…"
         return f"{base}{suffix}"
@@ -4590,37 +4599,43 @@ def _ott_platform_rank(platform: str) -> int:
 _OTT_LANG_SECTIONS: tuple[tuple[str, str], ...] = (
     ("ml", "1. Malayalam"),
     ("ta", "2. Tamil"),
-    ("en", "3. English"),
-    ("hi", "4. Hindi"),
-    ("kn", "5. Kannada"),
-    ("te", "6. Telugu"),
+    ("te", "3. Telugu"),
+    ("kn", "4. Kannada"),
+    ("hi", "5. Hindi"),
+    ("en", "6. English"),
+    ("ko", "7. Korean"),
+    ("series", "8. Series (Web/TV)"),
+    ("other", "9. International"),
 )
 
 _OTT_LANG_ALIASES: dict[str, str] = {
     "ml": "ml", "mal": "ml", "malayalam": "ml", "mollywood": "ml",
     "ta": "ta", "tam": "ta", "tamil": "ta", "kollywood": "ta",
-    "en": "en", "eng": "en", "english": "en", "hollywood": "en",
-    "hi": "hi", "hin": "hi", "hindi": "hi", "bollywood": "hi",
-    "kn": "kn", "kan": "kn", "kannada": "kn", "sandalwood": "kn",
     "te": "te", "tel": "te", "telugu": "te", "tollywood": "te",
+    "kn": "kn", "kan": "kn", "kannada": "kn", "sandalwood": "kn",
+    "hi": "hi", "hin": "hi", "hindi": "hi", "bollywood": "hi",
+    "en": "en", "eng": "en", "english": "en", "hollywood": "en",
+    "ko": "ko", "kor": "ko", "korean": "ko", "k-drama": "ko", "kdrama": "ko",
 }
 
 _OTT_HEADLINE_LANG_RE = re.compile(
-    r"\b(malayalam|tamil|english|hindi|kannada|telugu)\b",
+    r"\b(malayalam|tamil|telugu|kannada|hindi|english|korean|k-drama|kdrama)\b",
     re.IGNORECASE,
 )
 
 
 def _normalize_ott_lang_key(raw_lang: str) -> str:
-    """Return canonical bucket key ('ml','ta','en','hi','kn','te') or 'other' (never guesses)."""
+    """Return canonical bucket key ('ml','ta','te','kn','hi','en','ko','series') or 'other' (never guesses)."""
     tok = re.split(r"[,;/|]", str(raw_lang or "").strip().lower())[0].strip()
     tok = tok.split("-")[0].strip()
+    if tok == "series":
+        return "series"
     return _OTT_LANG_ALIASES.get(tok, "other")
 
 
 def _extract_jw_language_code(prod_countries: list[str], audio_langs: list[str]) -> str:
-    """Conservatively confirm movie language from JustWatch productionCountries + offer audioLanguages.
-    Returns 'ml'|'ta'|'en'|'hi'|'kn'|'te' ONLY when unambiguous; otherwise '' (goes to Other/World)."""
+    """Conservatively confirm movie/series language from JustWatch productionCountries + offer audioLanguages.
+    Returns 'ml'|'ta'|'te'|'kn'|'hi'|'en'|'ko' ONLY when unambiguous; otherwise '' (goes to International/Series)."""
     countries = {str(c).upper() for c in (prod_countries or []) if c}
     base_langs = []
     seen = set()
@@ -4629,20 +4644,22 @@ def _extract_jw_language_code(prod_countries: list[str], audio_langs: list[str])
         if code and code not in seen:
             seen.add(code)
             base_langs.append(code)
+    if "KR" in countries and ("ko" in base_langs or not base_langs):
+        return "ko"
     if not base_langs:
         return ""
+    if base_langs == ["ko"]:
+        return "ko"
     indian_codes = [c for c in base_langs if c in ("ml", "ta", "hi", "kn", "te")]
     if "IN" in countries:
-        # Unambiguous single Indian language OR exact primary Indian audio
         if len(indian_codes) == 1:
             return indian_codes[0]
         if base_langs == ["en"]:
             return "en"
         return ""
-    # Non-India productions: never mistake a Hindi/Tamil dub for original language!
     if "en" in base_langs:
         return "en"
-    if len(base_langs) == 1 and base_langs[0] in ("ml", "ta", "hi", "kn", "te", "en"):
+    if len(base_langs) == 1 and base_langs[0] in ("ml", "ta", "te", "kn", "hi", "en", "ko"):
         return base_langs[0]
     return ""
 
@@ -4681,6 +4698,7 @@ def _clean_jw_platform_label(clear_name: str, short_name: str = "") -> tuple[str
         (("wavve",), "wavve", 22),
         (("watcha",), "Watcha", 23),
         (("viki",), "Viki", 24),
+        (("tving",), "TVING", 25),
     )
     if sn in ("pva", "nfa") or "apple tv channel" in low or "roku premium channel" in low:
         return "", 99
@@ -4763,28 +4781,32 @@ def _classify_ott_release_type(orig_date: str, ott_date: str, headline: str = ""
 
 def _ott_type_badge_from_source(source_name: str) -> str:
     sn = str(source_name or "")
+    badges = []
+    if "[Series]" in sn or "SHOW_SEASON" in sn:
+        badges.append("[Series]")
     if "Theatrical→OTT" in sn:
-        return " [T→OTT]"
-    if "Direct OTT" in sn:
-        return " [Direct]"
-    return ""
+        badges.append("[T→OTT]")
+    elif "Direct OTT" in sn:
+        badges.append("[Direct]")
+    return (" " + " ".join(badges)) if badges else ""
 
 
-def _build_monthly_ott_table_text(month_label: str, releases: list[dict], updated_date: str, is_final: bool = False) -> str:
-    """Format verified worldwide OTT releases grouped strictly in user order:
-    1. Malayalam, 2. Tamil, 3. English, 4. Hindi, 5. Kannada, 6. Telugu, plus Other / World.
-    Strictly excludes any entry without a confirmed YYYY-MM-DD release date (>= 2027-01-01).
-    Shows Date (DD/MM), Movie (Year), OTT Platform, and verified [T→OTT] / [Direct] tag."""
-    # Point 6: strictly drop any row without a confirmed valid release date
+def _build_monthly_ott_pages(month_label: str, releases: list[dict], updated_date: str, is_final: bool = False) -> list[str]:
+    """Build 1 or more clean Telegram HTML messages (Part 1 pinned, Part 2+ continuation ONLY when needed)
+    so 100% of verified 2027+ releases are shown with ZERO silent omissions.
+    Exact order: 1. Malayalam, 2. Tamil, 3. Telugu, 4. Kannada, 5. Hindi, 6. English, 7. Korean, 8. Series, 9. International."""
     verified = [r for r in releases if _is_valid_ott_iso_date(str(r.get("ott_release_date") or ""))]
     total_all = len(verified)
     buckets: dict[str, list[dict]] = {k: [] for k, _ in _OTT_LANG_SECTIONS}
-    buckets["other"] = []
     for r in verified:
-        lk = _normalize_ott_lang_key(str(r.get("og_language") or ""))
+        raw_l = str(r.get("og_language") or "")
+        sn = str(r.get("source_name") or "")
+        lk = _normalize_ott_lang_key(raw_l)
+        # Put un-languaged series cleanly under 8. Series (Web/TV); Indian/Korean/English series stay in their language!
+        if lk == "other" and ("[Series]" in sn or "SHOW_SEASON" in sn):
+            lk = "series"
         buckets[lk].append(r)
 
-    # Sort each language section chronologically (Date ASC, major platform first, Title ASC)
     for lk in buckets:
         buckets[lk].sort(
             key=lambda r: (
@@ -4794,69 +4816,57 @@ def _build_monthly_ott_table_text(month_label: str, releases: list[dict], update
             )
         )
 
-    caps: dict[str, int] = {"ml": 25, "ta": 25, "en": 30, "hi": 25, "kn": 20, "te": 25, "other": 35}
     heading_title = f"✅ Final OTT Releases – {escape(month_label)}" if is_final else f"📺 New OTT Releases – {escape(month_label)}"
-
-    def _render(cur_caps: dict[str, int]) -> tuple[str, int]:
-        shown = 0
-        lines: list[str] = [
-            f"<b>{heading_title}</b>",
-            "<i>[T→OTT] Theatrical → OTT · [Direct] Direct OTT</i>",
-            DIVIDER,
-        ]
-        for key, heading in _OTT_LANG_SECTIONS:
-            items = buckets[key]
-            lines.append(f"<b>{heading}</b>")
-            if not items:
-                lines.append("<i>• Waiting for verified releases…</i>")
-            else:
-                take = items[: cur_caps.get(key, 10)]
-                for r in take:
-                    dt_s = _format_ott_short_date(str(r.get("ott_release_date") or ""))
-                    ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=28)
-                    plat = str(r.get("platform") or "").strip()
-                    badge = _ott_type_badge_from_source(str(r.get("source_name") or ""))
-                    lines.append(f"• {dt_s} · {escape(ttl)} — <b>{escape(plat)}</b>{badge}")
-                    shown += 1
-                if len(items) > len(take):
-                    lines.append(f"<i>  +{len(items) - len(take)} more verified</i>")
-            lines.append("")
-        other_items = buckets["other"]
-        if other_items and cur_caps.get("other", 0) > 0:
-            lines.append("<b>🌍 Other / World</b>")
-            take = other_items[: cur_caps["other"]]
-            for r in take:
+    # Build ordered section blocks
+    section_blocks: list[list[str]] = []
+    for key, heading in _OTT_LANG_SECTIONS:
+        items = buckets[key]
+        blk = [f"<b>{heading} ({len(items)})</b>"]
+        if not items:
+            blk.append("<i>• Waiting for verified releases…</i>")
+        else:
+            for r in items:
                 dt_s = _format_ott_short_date(str(r.get("ott_release_date") or ""))
                 ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=28)
                 plat = str(r.get("platform") or "").strip()
                 badge = _ott_type_badge_from_source(str(r.get("source_name") or ""))
-                lines.append(f"• {dt_s} · {escape(ttl)} — <b>{escape(plat)}</b>{badge}")
-                shown += 1
-            if len(other_items) > len(take):
-                lines.append(f"<i>  +{len(other_items) - len(take)} more verified</i>")
-            lines.append("")
-        if total_all > shown:
-            foot = f"<i>Showing {shown} of {total_all} verified worldwide · Updated: {escape(updated_date)} · {escape(BRAND_NAME)}</i>"
-        else:
-            foot = f"<i>Total: {total_all} verified worldwide · Updated: {escape(updated_date)} · {escape(BRAND_NAME)}</i>"
-        lines.append(foot)
-        return "\n".join(lines), shown
+                blk.append(f"• {dt_s} · {escape(ttl)} — <b>{escape(plat)}</b>{badge}")
+        blk.append("")
+        section_blocks.append(blk)
 
-    msg, _ = _render(caps)
-    # Trim overflow cleanly (Other/World first, then English, then largest section) keeping all 1-6 headings intact
-    trim_order = ("other", "en", "hi", "ta", "te", "kn", "ml")
-    while len(msg) > 3950:
-        trimmed = False
-        for tk in trim_order:
-            min_cap = 0 if tk == "other" else 3
-            if caps[tk] > min_cap and len(buckets[tk]) >= caps[tk]:
-                caps[tk] -= 1
-                trimmed = True
-                break
-        if not trimmed:
-            break
-        msg, _ = _render(caps)
-    return msg
+    header_lines = [
+        f"<b>{heading_title}</b>",
+        "<i>[T→OTT] Theatrical→OTT · [Direct] Direct OTT · [Series] Web/TV</i>",
+        DIVIDER,
+    ]
+    footer_base = f"<i>Total: {total_all} verified worldwide · Updated: {escape(updated_date)} · {escape(BRAND_NAME)}</i>"
+
+    pages: list[str] = []
+    cur_lines: list[str] = list(header_lines)
+    max_chunk = 3850
+    for blk in section_blocks:
+        blk_txt = "\n".join(blk)
+        cur_txt = "\n".join(cur_lines)
+        if len(cur_txt) + len(blk_txt) + 120 <= max_chunk:
+            cur_lines.extend(blk)
+            continue
+        # Line-by-line split when a single section is very long
+        for idx, ln in enumerate(blk):
+            if len("\n".join(cur_lines)) + len(ln) + 120 > max_chunk and len(cur_lines) > 3:
+                pages.append("\n".join(cur_lines))
+                cur_lines = [f"<b>{heading_title} (Cont.)</b>", DIVIDER]
+                if idx > 0 and blk[0].startswith("<b>") and not ln.startswith("<b>"):
+                    cur_lines.append(blk[0])
+            cur_lines.append(ln)
+    if cur_lines:
+        cur_lines.append(footer_base)
+        pages.append("\n".join(cur_lines))
+    return pages[:3]  # Safety cap: at most 3 linked messages
+
+
+def _build_monthly_ott_table_text(month_label: str, releases: list[dict], updated_date: str, is_final: bool = False) -> str:
+    """Return Part 1 (pinned message) from _build_monthly_ott_pages."""
+    return _build_monthly_ott_pages(month_label, releases, updated_date, is_final=is_final)[0]
 
 
 _JUSTWATCH_GRAPHQL_URL = "https://apis.justwatch.com/graphql"
@@ -4871,6 +4881,16 @@ query GetNewMovies($country: Country!, $date: Date!, $first: Int!, $language: La
       node {
         id
         objectType
+        ... on Season {
+          show {
+            content(country: $country, language: $language) {
+              title
+              originalReleaseYear
+              productionCountries
+              fullPath
+            }
+          }
+        }
         content(country: $country, language: $language) {
           title
           originalReleaseYear
@@ -4882,6 +4902,9 @@ query GetNewMovies($country: Country!, $date: Date!, $first: Int!, $language: La
               imdbId
               tmdbId
             }
+          }
+          ... on SeasonContent {
+            seasonNumber
           }
         }
         offers(country: $country, platform: WEB) {
@@ -4906,8 +4929,8 @@ async def _scan_justwatch_monthly_ott_releases(
     full_month: bool = False,
 ) -> int:
     """100% keyless worldwide OTT release scanner powered by JustWatch's public GraphQL endpoint.
-    Queries ALL FLATRATE movie drops day-by-day across IN, US, GB, KR, JP, AE, SG (>= 2027-01-01),
-    including Amazon Channels & regional Indian OTTs, and extracts verified release year + language."""
+    Queries ALL FLATRATE MOVIE + SHOW_SEASON drops day-by-day across IN, US, GB, KR, JP, AE, SG (>= 2027-01-01),
+    including Amazon Channels, regional Indian OTTs, K-Dramas, and international series."""
     if today < _MIN_NEWS_DATE:
         return 0
     month_start = datetime.date(today.year, today.month, 1)
@@ -4933,95 +4956,113 @@ async def _scan_justwatch_monthly_ott_releases(
     for reg in _JUSTWATCH_REGIONS:
         if rate_limited:
             break
-        first_n = 40 if reg == "IN" else 20
+        first_n = 50 if reg == "IN" else 25
         for d_iso in dates:
             if rate_limited:
                 break
-            payload = {
-                "query": _JUSTWATCH_NEW_TITLES_QUERY,
-                "variables": {
-                    "country": reg,
-                    "date": d_iso,
-                    "first": first_n,
-                    "language": "en",
-                    "filter": {
-                        "objectTypes": ["MOVIE"],
-                        "monetizationTypes": ["FLATRATE"],
-                        "releaseYear": {"min": min_release_year},
+            for obj_type in ("MOVIE", "SHOW_SEASON"):
+                if rate_limited:
+                    break
+                payload = {
+                    "query": _JUSTWATCH_NEW_TITLES_QUERY,
+                    "variables": {
+                        "country": reg,
+                        "date": d_iso,
+                        "first": first_n,
+                        "language": "en",
+                        "filter": {
+                            "objectTypes": [obj_type],
+                            "monetizationTypes": ["FLATRATE"],
+                            "releaseYear": {"min": min_release_year},
+                        },
                     },
-                },
-            }
-            try:
-                async with sess.post(
-                    _JUSTWATCH_GRAPHQL_URL,
-                    json=payload,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=12),
-                ) as resp:
-                    if resp.status == 429:
-                        logger.debug("JustWatch rate limited (429), stopping scan gracefully.")
-                        rate_limited = True
-                        break
-                    if resp.status != 200:
+                }
+                try:
+                    async with sess.post(
+                        _JUSTWATCH_GRAPHQL_URL,
+                        json=payload,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=12),
+                    ) as resp:
+                        if resp.status == 429:
+                            logger.debug("JustWatch rate limited (429), stopping scan gracefully.")
+                            rate_limited = True
+                            break
+                        if resp.status != 200:
+                            continue
+                        data = await resp.json()
+                    if data.get("errors"):
                         continue
-                    data = await resp.json()
-                if data.get("errors"):
-                    continue
-                edges = ((data.get("data") or {}).get("newTitles") or {}).get("edges") or []
-                for edge in edges:
-                    node = (edge or {}).get("node") or {}
-                    ct = node.get("content") or {}
-                    ttl = str(ct.get("title") or "").strip()
-                    ry = str(ct.get("originalReleaseYear") or "").strip()
-                    fp = str(ct.get("fullPath") or "").strip()
-                    prod_c = list(ct.get("productionCountries") or [])
-                    if not ttl or _is_non_cinema_item(ttl):
-                        continue
-                    if ry and not re.fullmatch(r"(?:19|20)\d{2}", ry):
-                        ry = ""
-                    if ry and int(ry) < min_release_year:
-                        continue
-                    plat_label, audio_langs = _pick_best_jw_offer(node.get("offers") or [])
-                    if not plat_label:
-                        continue
-                    ek = _canonical_entity_key(ttl)
-                    if not ek or not _is_safe_entity_for_registry_or_rss(ek) or ek in seen_ek:
-                        continue
-                    seen_ek.add(ek)
-                    og_lang = _extract_jw_language_code(prod_c, audio_langs)
-                    # Optional TMDB language confirmation when JustWatch audioLanguages is empty and TMDB_API_KEY is set
-                    if not og_lang and TMDB_API_KEY:
-                        tmdb_id = str(((ct.get("externalIds") or {}).get("tmdbId")) or "").strip()
-                        if tmdb_id.isdigit():
-                            try:
-                                async with sess.get(
-                                    f"https://api.themoviedb.org/3/movie/{tmdb_id}?api_key={TMDB_API_KEY}",
-                                    timeout=aiohttp.ClientTimeout(total=6),
-                                ) as tr:
-                                    if tr.status == 200:
-                                        tdata = await tr.json()
-                                        tl = str(tdata.get("original_language") or "").strip().lower()
-                                        if tl in ("ml", "ta", "en", "hi", "kn", "te"):
-                                            og_lang = tl
-                            except Exception:
-                                pass
-                    orig_dt = str(ct.get("originalReleaseDate") or "").strip()[:10]
-                    rel_type = _classify_ott_release_type(orig_dt, d_iso)
-                    src_tag = f"JustWatch ({reg}) · {rel_type}" if rel_type else f"JustWatch ({reg})"
-                    display_ttl = _format_ott_title_with_year(ttl, ry, max_len=28)
-                    ev_url = f"https://www.justwatch.com{fp}" if fp.startswith("/") else ""
-                    await record_verified_ott_release(
-                        ek, ym, display_ttl, plat_label,
-                        ott_release_date=d_iso,
-                        og_language=og_lang,
-                        source_name=src_tag,
-                        evidence_url=ev_url,
-                        verified_status="RELEASED",
-                    )
-                    added += 1
-            except Exception as exc:
-                logger.debug("JustWatch scan skip (%s/%s): %s", reg, d_iso, exc)
-    logger.info("JustWatch keyless OTT scan (%s, %s days): recorded=%s", ym, len(dates), added)
+                    edges = ((data.get("data") or {}).get("newTitles") or {}).get("edges") or []
+                    for edge in edges:
+                        node = (edge or {}).get("node") or {}
+                        n_type = str(node.get("objectType") or obj_type).upper()
+                        ct = node.get("content") or {}
+                        if n_type == "SHOW_SEASON":
+                            show_ct = ((node.get("show") or {}).get("content") or {})
+                            s_title = str(show_ct.get("title") or "").strip()
+                            sn_num = ct.get("seasonNumber")
+                            if not s_title:
+                                continue
+                            ttl = f"{s_title} S{sn_num}" if sn_num else s_title
+                            ry = str(ct.get("originalReleaseYear") or show_ct.get("originalReleaseYear") or "").strip()
+                            fp = str(show_ct.get("fullPath") or ct.get("fullPath") or "").strip()
+                            prod_c = list(show_ct.get("productionCountries") or [])
+                            orig_dt = ""
+                        else:
+                            ttl = str(ct.get("title") or "").strip()
+                            ry = str(ct.get("originalReleaseYear") or "").strip()
+                            fp = str(ct.get("fullPath") or "").strip()
+                            prod_c = list(ct.get("productionCountries") or [])
+                            orig_dt = str(ct.get("originalReleaseDate") or "").strip()[:10]
+                        if not ttl or _is_non_cinema_item(ttl):
+                            continue
+                        if ry and not re.fullmatch(r"(?:19|20)\d{2}", ry):
+                            ry = ""
+                        if ry and int(ry) < min_release_year:
+                            continue
+                        plat_label, audio_langs = _pick_best_jw_offer(node.get("offers") or [])
+                        if not plat_label:
+                            continue
+                        ek = _canonical_entity_key(ttl)
+                        if not ek or not _is_safe_entity_for_registry_or_rss(ek) or ek in seen_ek:
+                            continue
+                        seen_ek.add(ek)
+                        og_lang = _extract_jw_language_code(prod_c, audio_langs)
+                        if not og_lang and n_type == "MOVIE" and TMDB_API_KEY:
+                            tmdb_id = str(((ct.get("externalIds") or {}).get("tmdbId")) or "").strip()
+                            if tmdb_id.isdigit():
+                                try:
+                                    async with sess.get(
+                                        f"https://api.themoviedb.org/3/movie/{tmdb_id}?api_key={TMDB_API_KEY}",
+                                        timeout=aiohttp.ClientTimeout(total=6),
+                                    ) as tr:
+                                        if tr.status == 200:
+                                            tdata = await tr.json()
+                                            tl = str(tdata.get("original_language") or "").strip().lower()
+                                            if tl in ("ml", "ta", "te", "kn", "hi", "en", "ko"):
+                                                og_lang = tl
+                                except Exception:
+                                    pass
+                        if n_type == "SHOW_SEASON":
+                            src_tag = f"JustWatch ({reg}) · [Series]"
+                        else:
+                            rel_type = _classify_ott_release_type(orig_dt, d_iso)
+                            src_tag = f"JustWatch ({reg}) · {rel_type}" if rel_type else f"JustWatch ({reg})"
+                        display_ttl = _format_ott_title_with_year(ttl, ry, max_len=28)
+                        ev_url = f"https://www.justwatch.com{fp}" if fp.startswith("/") else ""
+                        await record_verified_ott_release(
+                            ek, ym, display_ttl, plat_label,
+                            ott_release_date=d_iso,
+                            og_language=og_lang,
+                            source_name=src_tag,
+                            evidence_url=ev_url,
+                            verified_status="RELEASED",
+                        )
+                        added += 1
+                except Exception as exc:
+                    logger.debug("JustWatch scan skip (%s/%s/%s): %s", reg, d_iso, obj_type, exc)
+    logger.info("JustWatch keyless OTT scan (%s, %s days, MOVIE+SERIES): recorded=%s", ym, len(dates), added)
     return added
 
 
@@ -5043,6 +5084,10 @@ _WORLDWIDE_OTT_SCAN_URLS: tuple[str, ...] = (
     "https://news.google.com/rss/search?q=when:7d+(%22to+premiere+on%22+OR+%22to+stream+on%22+OR+%22streaming+from%22+OR+%22now+streaming+on%22)+(JioHotstar+OR+Hotstar+OR+Netflix+OR+%22Prime+Video%22+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+%22Sun+NXT%22+OR+ManoramaMAX+OR+%22Saina+Play%22)+-game+-gaming+-GTA+-week+-weekend&hl=en-IN&gl=IN&ceid=IN:en",
     # 8. Fast Day-1 Indian language-explicit OTT headlines (enriches exact ml/ta/te/kn/hi language labels!)
     "https://news.google.com/rss/search?q=when:7d+(Malayalam+OR+Tamil+OR+Telugu+OR+Kannada+OR+Hindi)+(%22OTT+release%22+OR+%22now+streaming%22+OR+%22streaming+on%22+OR+%22to+stream+on%22)+-game+-gaming+-GTA+-week+-weekend&hl=en-IN&gl=IN&ceid=IN:en",
+    # 9. Deep Korean movies & K-dramas OTT releases
+    "https://news.google.com/rss/search?q=when:7d+(Korean+OR+%22K-drama%22+OR+Kdrama)+(%22now+streaming%22+OR+%22streaming+on%22+OR+%22to+stream+on%22+OR+%22to+premiere+on%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Disney%2B%22+OR+Viki+OR+TVING+OR+JioHotstar)+-game+-gaming+-GTA&hl=en-US&gl=US&ceid=US:en",
+    # 10. Deep Web Series / TV Seasons (India + Global)
+    "https://news.google.com/rss/search?q=when:7d+(%22web+series%22+OR+%22season+1%22+OR+%22season+2%22+OR+%22season+3%22)+(%22now+streaming%22+OR+%22streaming+on%22+OR+%22to+stream+on%22+OR+%22to+premiere+on%22)+(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+ZEE5+OR+SonyLIV+OR+%22Apple+TV%2B%22+OR+%22Disney%2B%22)+-game+-gaming+-GTA+-week+-weekend&hl=en-IN&gl=IN&ceid=IN:en",
 )
 
 _OTT_PREMIERE_DATE_RE = re.compile(
@@ -5275,11 +5320,11 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
     # Worldwide keyless JustWatch + optional TMDB + Google News RSS & Dedicated OTT outlets scan (all strictly >= 2027-01-01!)
     try:
         jw_backfill_ym = (await get_bot_setting("last_jw_backfill_ym", "")).strip()
-        need_jw_full = (jw_backfill_ym != f"{ym}:v4") or force or (not existing)
+        need_jw_full = (jw_backfill_ym != f"{ym}:v5") or force or (not existing)
         async with aiohttp.ClientSession() as sess:
             await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=need_jw_full)
             if need_jw_full:
-                await set_bot_setting("last_jw_backfill_ym", f"{ym}:v4")
+                await set_bot_setting("last_jw_backfill_ym", f"{ym}:v5")
             await _scan_tmdb_monthly_ott_releases(sess, ym, today)
             # Build lookup of already-recorded releases this month so RSS can enrich missing language tags cleanly
             existing_rows = await get_verified_ott_releases_for_month(ym)
@@ -5371,8 +5416,10 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
         return False, f"No verified OTT releases for {ym}"
 
     month_label = today.strftime("%B %Y").upper()
-    text = _build_monthly_ott_table_text(month_label, releases, today.isoformat())
-    sig = f"{ym}:{len(releases)}:" + hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:12]
+    pages = _build_monthly_ott_pages(month_label, releases, today.isoformat())
+    text = pages[0]
+    joined_sig = "\n---\n".join(pages)
+    sig = f"{ym}:{len(releases)}:{len(pages)}:" + hashlib.sha1(joined_sig.encode("utf-8", "ignore")).hexdigest()[:12]
     last_sig = (await get_bot_setting("last_monthly_ott_sig", "")).strip()
     saved_mid = int((existing or {}).get("message_id") or 0)
     if not force and existing and saved_mid > 0 and sig == last_sig:
@@ -5380,16 +5427,49 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
 
     target = _normalize_chat_target(channel)
 
+    async def _sync_extra_pages(main_mid: int) -> None:
+        # Keep Part 2/3 live-edited right under the pinned message ONLY when overflow exists (zero hidden titles!)
+        for p_idx in (2, 3):
+            key = f"monthly_ott_p{p_idx}_mid_{ym}"
+            old_pid = int((await get_bot_setting(key, "0")) or "0")
+            if len(pages) >= p_idx:
+                p_txt = pages[p_idx - 1]
+                if old_pid > 0:
+                    try:
+                        await bot.edit_message_text(chat_id=target, message_id=old_pid, text=p_txt, disable_web_page_preview=True)
+                        continue
+                    except TelegramBadRequest as pe:
+                        if "not modified" in str(pe).lower():
+                            continue
+                    except Exception:
+                        pass
+                try:
+                    sent_p = await bot.send_message(chat_id=target, text=p_txt, disable_web_page_preview=True, reply_to_message_id=main_mid or None)
+                    new_pid = int(getattr(sent_p, "message_id", 0) or 0)
+                    if new_pid > 0:
+                        await set_bot_setting(key, str(new_pid))
+                        await record_channel_post(target, new_pid, f"monthly_ott_{ym}_p{p_idx}", post_kind="monthly_ott_report", post_month=ym)
+                except Exception as pe2:
+                    logger.debug("Monthly OTT Part %s send skip: %s", p_idx, pe2)
+            elif old_pid > 0:
+                try:
+                    await bot.delete_message(chat_id=target, message_id=old_pid)
+                except Exception:
+                    pass
+                await set_bot_setting(key, "0")
+
     # Edit existing pinned message in place when new verified OTT releases arrive during the month
     if existing and saved_mid > 0:
         try:
             await bot.edit_message_text(chat_id=target, message_id=saved_mid, text=text, disable_web_page_preview=True)
+            await _sync_extra_pages(saved_mid)
             await save_monthly_report(ym, target, saved_mid, len(releases), pinned=bool(existing.get("pinned")))
             await set_bot_setting("last_monthly_ott_sig", sig)
-            logger.info("Monthly OTT list (%s) updated in place: count=%s mid=%s", ym, len(releases), saved_mid)
-            return True, f"Updated pinned New OTT Releases ({month_label}): {len(releases)} verified"
+            logger.info("Monthly OTT list (%s) updated in place: count=%s pages=%s mid=%s", ym, len(releases), len(pages), saved_mid)
+            return True, f"Updated pinned New OTT Releases ({month_label}): {len(releases)} verified ({len(pages)} part(s))"
         except TelegramBadRequest as edit_exc:
             if "not modified" in str(edit_exc).lower():
+                await _sync_extra_pages(saved_mid)
                 await save_monthly_report(ym, target, saved_mid, len(releases), pinned=bool(existing.get("pinned")))
                 await set_bot_setting("last_monthly_ott_sig", sig)
                 return False, f"Monthly OTT list ({ym}) unchanged"
@@ -5408,10 +5488,11 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
             except Exception as pin_exc:
                 logger.warning("Pin monthly OTT list failed (%s): %s", target, pin_exc)
             await record_channel_post(target, mid, f"monthly_ott_{ym}", post_kind="monthly_ott_report", post_month=ym)
+            await _sync_extra_pages(mid)
             await save_monthly_report(ym, target, mid, len(releases), pinned=pinned_ok)
             await set_bot_setting("last_monthly_ott_sig", sig)
-        logger.info("Monthly OTT list (%s) posted: count=%s pinned=%s", ym, len(releases), pinned_ok)
-        return True, f"New OTT Releases ({month_label}) posted ({len(releases)} verified, pinned={pinned_ok})"
+        logger.info("Monthly OTT list (%s) posted: count=%s pages=%s pinned=%s", ym, len(releases), len(pages), pinned_ok)
+        return True, f"New OTT Releases ({month_label}) posted ({len(releases)} verified, {len(pages)} part(s), pinned={pinned_ok})"
     except Exception as exc:
         logger.warning("Monthly OTT list send failed: %s", exc)
         return False, f"Failed: {exc}"
