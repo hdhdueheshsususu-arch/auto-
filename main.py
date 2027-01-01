@@ -125,6 +125,7 @@ async def main() -> None:
     try:
         menu_commands = [
             BotCommand(command="start", description="Start the bot"),
+            BotCommand(command="ottreleases", description="Verified 2027 OTT releases & platforms"),
             BotCommand(command="help", description="Command guide & help"),
         ]
         try:
