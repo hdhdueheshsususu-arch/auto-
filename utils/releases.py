@@ -4956,34 +4956,48 @@ async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool,
     return True, f"Cleanup for {prev_ym}: deleted {deleted_cnt}/{attempted} (failed {failed_cnt})"
 
 
+_OTT_BOOT_SCAN_DONE = False
+
+
 async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tuple[bool, str]:
-    """Maintain ONE live pinned 'New OTT Releases' (Movie | OTT Platform) table for the current
+    """Maintain ONE live pinned 'New OTT Releases' (Date | Movie (Year) | Platform) table for the current
     month from Day 1 through Month End:
-    - Scans verified worldwide actually-released OTT movies published >= 2027-01-01 inside this month.
-    - Posts & automatically PINS the table on the 1st (or immediately on redeploy when first verified release exists).
+    - Always runs ONE immediate scan on startup/redeploy (bypassing stale cooldowns from prior containers).
+    - Scans keyless JustWatch GraphQL + optional TMDB + 6 Google News/OTT feeds (>= 2027-01-01).
+    - Posts & automatically PINS the table on the 1st (or immediately on redeploy when verified releases exist).
     - Edits the SAME pinned message in place whenever newly-verified worldwide OTT releases arrive.
     - NEVER invents fake movies, platforms, or dates."""
+    global _OTT_BOOT_SCAN_DONE
     channel = await get_active_updates_channel()
     if not channel:
+        if not _OTT_BOOT_SCAN_DONE or force:
+            _OTT_BOOT_SCAN_DONE = True
+            logger.info("Monthly OTT list skipped: no updates channel set (use /setchannel).")
         return False, "No channel set"
     today = _ist_today()
     ym = today.strftime("%Y-%m")
     existing = await get_monthly_report(ym)
     if not force:
         if not await is_autopost_enabled():
+            if not _OTT_BOOT_SCAN_DONE:
+                _OTT_BOOT_SCAN_DONE = True
+                logger.info("Monthly OTT list (%s) skipped: Auto-post is OFF (use /autopost on).", ym)
             return False, "Auto-post OFF"
         now_ts = int(time.time())
         last_scan = int((await get_bot_setting("last_monthly_ott_scan_at", "0")) or "0")
         cooldown_sec = 3600 if not existing else 10800  # 1h while waiting for first release, 3h once pinned
-        if now_ts - last_scan < cooldown_sec:
+        if _OTT_BOOT_SCAN_DONE and (now_ts - last_scan < cooldown_sec):
             logger.debug("Monthly OTT list (%s): scan throttled (%ss cooldown).", ym, cooldown_sec)
             return False, f"Throttled ({cooldown_sec // 3600}h cooldown)"
+        if not _OTT_BOOT_SCAN_DONE:
+            logger.info("Monthly OTT list (%s): running immediate startup scan for %s...", ym, channel)
         await set_bot_setting("last_monthly_ott_scan_at", str(now_ts))
+    _OTT_BOOT_SCAN_DONE = True
 
     # Worldwide keyless JustWatch + optional TMDB + Google News RSS & Dedicated OTT outlets scan (all strictly >= 2027-01-01!)
     try:
         jw_backfill_ym = (await get_bot_setting("last_jw_backfill_ym", "")).strip()
-        need_jw_full = (jw_backfill_ym != ym) or force
+        need_jw_full = (jw_backfill_ym != ym) or force or (not existing)
         async with aiohttp.ClientSession() as sess:
             await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=need_jw_full)
             if need_jw_full:
