@@ -862,12 +862,58 @@ async def cmd_ott_check(message: Message) -> None:
     await status.edit_text(f"<b>📡 {fmt('CHANNEL UPDATE RESULT')}</b>\n{escape(msg)}")
 
 
-@router.message(Command("monthlyreport", ignore_case=True))
+@router.message(Command("monthlyreport", "pinott", ignore_case=True))
 async def cmd_monthly_report(message: Message) -> None:
-    """Owner-only: post this month's movie & OTT roundup to the connected channel."""
+    """Owner-only: immediately scan worldwide OTT releases (keyless JustWatch + TMDB + RSS) and post/update the pinned table."""
     if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
         return
-    from utils.releases import post_monthly_roundup_to_channel
-    status = await message.answer(f"<i>{fmt('Generating monthly movie & OTT roundup...')}</i>")
-    _, msg = await post_monthly_roundup_to_channel(message.bot, force=True)
-    await status.edit_text(f"<b>📅 {fmt('MONTHLY ROUNDUP')}</b>\n{escape(msg)}")
+    from utils.releases import post_monthly_ott_release_report
+    status = await message.answer(f"<i>{fmt('Scanning worldwide OTT releases & updating pinned table...')}</i>")
+    _, msg = await post_monthly_ott_release_report(message.bot, force=True)
+    await status.edit_text(f"<b>📺 {fmt('MONTHLY OTT TABLE')}</b>\n{escape(msg)}")
+
+
+@router.message(Command("cleanchannel", ignore_case=True))
+async def cmd_clean_channel(message: Message) -> None:
+    """Owner-only: delete old untracked channel messages in a message-ID range (preserves current pinned OTT report)."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].isdigit():
+        await message.answer(
+            "<b>🧹 Clean Old Channel Posts</b>\n"
+            "Usage: <code>/cleanchannel &lt;from_id&gt; &lt;to_id&gt;</code>\n"
+            "<i>Tip: Right-click / Copy Link of oldest &amp; newest old posts in your channel — the last number in the link is the message ID.</i>"
+        )
+        return
+    start_id, end_id = int(parts[1]), int(parts[2])
+    if start_id > end_id:
+        start_id, end_id = end_id, start_id
+    if end_id - start_id > 500:
+        await message.answer("⚠️ Max 500 messages per run. Split into smaller ranges.")
+        return
+    from utils.releases import _normalize_chat_target, get_active_updates_channel, _ist_today
+    from database.db import get_monthly_report
+    channel = await get_active_updates_channel()
+    if not channel:
+        await message.answer("⚠️ No channel configured. Use /setchannel first.")
+        return
+    target = _normalize_chat_target(channel)
+    cur_rep = await get_monthly_report(_ist_today().strftime("%Y-%m"))
+    protected_mid = int((cur_rep or {}).get("message_id") or 0)
+    status = await message.answer(f"<i>Deleting channel messages {start_id}–{end_id}...</i>")
+    deleted, failed = 0, 0
+    for mid in range(start_id, end_id + 1):
+        if protected_mid and mid == protected_mid:
+            continue
+        try:
+            await message.bot.delete_message(chat_id=target, message_id=mid)
+            deleted += 1
+        except Exception:
+            failed += 1
+        if (deleted + failed) % 20 == 0:
+            await asyncio.sleep(0.5)
+    await status.edit_text(
+        f"<b>🧹 {fmt('CHANNEL CLEANUP DONE')}</b>\n"
+        f"Deleted: <b>{deleted}</b> · Skipped/Missing: <b>{failed}</b>"
+    )
