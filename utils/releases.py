@@ -4716,14 +4716,71 @@ def _pick_best_jw_offer(offers: list[dict]) -> tuple[str, list[str]]:
     return best_label, audio_langs
 
 
-def _build_monthly_ott_table_text(month_label: str, releases: list[dict], updated_date: str) -> str:
+_OTT_DIRECT_RE = re.compile(
+    r"\b(direct[-\s]+(?:to[-\s]+)?ott|direct[-\s]+digital|skipping\s+theat(?:er|re)s?|"
+    r"netflix\s+original|prime\s+video\s+original|jiohotstar\s+original|disney\+?\s+original|"
+    r"apple\s+tv\+?\s+original|streaming\s+original)\b",
+    re.IGNORECASE,
+)
+_OTT_THEATRICAL_RE = re.compile(
+    r"\b(post[-\s]?theatrical|after\s+(?:its\s+)?theatrical\s+run|after\s+hitting\s+(?:theat(?:er|re)s?|cinemas)|"
+    r"theatrical\s+run|from\s+theat(?:er|re)s?\s+to\s+ott)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_ott_iso_date(iso_date: str) -> bool:
+    s = str(iso_date or "").strip()[:10]
+    if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", s):
+        return False
+    try:
+        dt = datetime.date.fromisoformat(s)
+        return dt >= _MIN_NEWS_DATE
+    except ValueError:
+        return False
+
+
+def _classify_ott_release_type(orig_date: str, ott_date: str, headline: str = "") -> str:
+    """Return 'Theatrical→OTT', 'Direct OTT', or '' (never guesses when unconfirmed)."""
+    hl = headline or ""
+    if _OTT_DIRECT_RE.search(hl):
+        return "Direct OTT"
+    if _OTT_THEATRICAL_RE.search(hl):
+        return "Theatrical→OTT"
+    if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", str(orig_date or "")[:10]) and re.fullmatch(r"20\d{2}-\d{2}-\d{2}", str(ott_date or "")[:10]):
+        try:
+            o_dt = datetime.date.fromisoformat(orig_date[:10])
+            s_dt = datetime.date.fromisoformat(ott_date[:10])
+            gap = (s_dt - o_dt).days
+            if gap >= 14:
+                return "Theatrical→OTT"
+            if -7 <= gap <= 3:
+                return "Direct OTT"
+        except ValueError:
+            pass
+    return ""
+
+
+def _ott_type_badge_from_source(source_name: str) -> str:
+    sn = str(source_name or "")
+    if "Theatrical→OTT" in sn:
+        return " [T→OTT]"
+    if "Direct OTT" in sn:
+        return " [Direct]"
+    return ""
+
+
+def _build_monthly_ott_table_text(month_label: str, releases: list[dict], updated_date: str, is_final: bool = False) -> str:
     """Format verified worldwide OTT releases grouped strictly in user order:
     1. Malayalam, 2. Tamil, 3. English, 4. Hindi, 5. Kannada, 6. Telugu, plus Other / World.
-    Every entry shows verified Date (DD/MM), Movie (Year), and OTT Platform."""
-    total_all = len(releases)
+    Strictly excludes any entry without a confirmed YYYY-MM-DD release date (>= 2027-01-01).
+    Shows Date (DD/MM), Movie (Year), OTT Platform, and verified [T→OTT] / [Direct] tag."""
+    # Point 6: strictly drop any row without a confirmed valid release date
+    verified = [r for r in releases if _is_valid_ott_iso_date(str(r.get("ott_release_date") or ""))]
+    total_all = len(verified)
     buckets: dict[str, list[dict]] = {k: [] for k, _ in _OTT_LANG_SECTIONS}
     buckets["other"] = []
-    for r in releases:
+    for r in verified:
         lk = _normalize_ott_lang_key(str(r.get("og_language") or ""))
         buckets[lk].append(r)
 
@@ -4737,13 +4794,14 @@ def _build_monthly_ott_table_text(month_label: str, releases: list[dict], update
             )
         )
 
-    # Per-section initial caps using Telegram's full ~4000-char budget cleanly (auto-trimmed below if exceeded)
     caps: dict[str, int] = {"ml": 25, "ta": 25, "en": 30, "hi": 25, "kn": 20, "te": 25, "other": 35}
+    heading_title = f"✅ Final OTT Releases – {escape(month_label)}" if is_final else f"📺 New OTT Releases – {escape(month_label)}"
 
     def _render(cur_caps: dict[str, int]) -> tuple[str, int]:
         shown = 0
         lines: list[str] = [
-            f"<b>📺 New OTT Releases – {escape(month_label)}</b>",
+            f"<b>{heading_title}</b>",
+            "<i>[T→OTT] Theatrical → OTT · [Direct] Direct OTT</i>",
             DIVIDER,
         ]
         for key, heading in _OTT_LANG_SECTIONS:
@@ -4755,9 +4813,10 @@ def _build_monthly_ott_table_text(month_label: str, releases: list[dict], update
                 take = items[: cur_caps.get(key, 10)]
                 for r in take:
                     dt_s = _format_ott_short_date(str(r.get("ott_release_date") or ""))
-                    ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=30)
+                    ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=28)
                     plat = str(r.get("platform") or "").strip()
-                    lines.append(f"• {dt_s} · {escape(ttl)} — <b>{escape(plat)}</b>")
+                    badge = _ott_type_badge_from_source(str(r.get("source_name") or ""))
+                    lines.append(f"• {dt_s} · {escape(ttl)} — <b>{escape(plat)}</b>{badge}")
                     shown += 1
                 if len(items) > len(take):
                     lines.append(f"<i>  +{len(items) - len(take)} more verified</i>")
@@ -4768,9 +4827,10 @@ def _build_monthly_ott_table_text(month_label: str, releases: list[dict], update
             take = other_items[: cur_caps["other"]]
             for r in take:
                 dt_s = _format_ott_short_date(str(r.get("ott_release_date") or ""))
-                ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=30)
+                ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=28)
                 plat = str(r.get("platform") or "").strip()
-                lines.append(f"• {dt_s} · {escape(ttl)} — <b>{escape(plat)}</b>")
+                badge = _ott_type_badge_from_source(str(r.get("source_name") or ""))
+                lines.append(f"• {dt_s} · {escape(ttl)} — <b>{escape(plat)}</b>{badge}")
                 shown += 1
             if len(other_items) > len(take):
                 lines.append(f"<i>  +{len(other_items) - len(take)} more verified</i>")
@@ -4816,6 +4876,7 @@ query GetNewMovies($country: Country!, $date: Date!, $first: Int!, $language: La
           originalReleaseYear
           fullPath
           ... on MovieOrShowContent {
+            originalReleaseDate
             productionCountries
             externalIds {
               imdbId
@@ -4944,13 +5005,16 @@ async def _scan_justwatch_monthly_ott_releases(
                                             og_lang = tl
                             except Exception:
                                 pass
-                    display_ttl = _format_ott_title_with_year(ttl, ry, max_len=30)
+                    orig_dt = str(ct.get("originalReleaseDate") or "").strip()[:10]
+                    rel_type = _classify_ott_release_type(orig_dt, d_iso)
+                    src_tag = f"JustWatch ({reg}) · {rel_type}" if rel_type else f"JustWatch ({reg})"
+                    display_ttl = _format_ott_title_with_year(ttl, ry, max_len=28)
                     ev_url = f"https://www.justwatch.com{fp}" if fp.startswith("/") else ""
                     await record_verified_ott_release(
                         ek, ym, display_ttl, plat_label,
                         ott_release_date=d_iso,
                         og_language=og_lang,
-                        source_name=f"JustWatch ({reg})",
+                        source_name=src_tag,
                         evidence_url=ev_url,
                         verified_status="RELEASED",
                     )
@@ -5140,6 +5204,25 @@ async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool,
     prev_month_end = first_of_this_month - datetime.timedelta(days=1)
     prev_ym = prev_month_end.strftime("%Y-%m")
 
+    # Finalize previous calendar month's complete OTT collection on the 1st before unpinning (Point 8)
+    if prev_ym >= "2027-01" and (await get_bot_setting("last_finalized_ym", "")).strip() != prev_ym:
+        try:
+            async with aiohttp.ClientSession() as sess:
+                await _scan_justwatch_monthly_ott_releases(sess, prev_ym, prev_month_end, full_month=True)
+            prev_releases = await get_verified_ott_releases_for_month(prev_ym)
+            prev_rep = await get_monthly_report(prev_ym)
+            if prev_releases and prev_rep and int(prev_rep.get("message_id") or 0) > 0:
+                prev_label = prev_month_end.strftime("%B %Y").upper()
+                final_txt = _build_monthly_ott_table_text(prev_label, prev_releases, today.isoformat(), is_final=True)
+                try:
+                    await bot.edit_message_text(chat_id=target, message_id=int(prev_rep["message_id"]), text=final_txt, disable_web_page_preview=True)
+                    logger.info("Finalized previous month OTT list (%s): %s verified", prev_ym, len(prev_releases))
+                except Exception as fin_exc:
+                    logger.debug("Finalize prev month edit skip (%s): %s", prev_ym, fin_exc)
+            await set_bot_setting("last_finalized_ym", prev_ym)
+        except Exception as fin_outer:
+            logger.debug("Finalize prev month skip (%s): %s", prev_ym, fin_outer)
+
     rows = await get_regular_posts_for_month(target, prev_ym)
     attempted = len(rows)
     deleted_cnt, failed_cnt = await _delete_tg_rows(bot, target, rows)
@@ -5192,11 +5275,11 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
     # Worldwide keyless JustWatch + optional TMDB + Google News RSS & Dedicated OTT outlets scan (all strictly >= 2027-01-01!)
     try:
         jw_backfill_ym = (await get_bot_setting("last_jw_backfill_ym", "")).strip()
-        need_jw_full = (jw_backfill_ym != f"{ym}:v3") or force or (not existing)
+        need_jw_full = (jw_backfill_ym != f"{ym}:v4") or force or (not existing)
         async with aiohttp.ClientSession() as sess:
             await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=need_jw_full)
             if need_jw_full:
-                await set_bot_setting("last_jw_backfill_ym", f"{ym}:v3")
+                await set_bot_setting("last_jw_backfill_ym", f"{ym}:v4")
             await _scan_tmdb_monthly_ott_releases(sess, ym, today)
             # Build lookup of already-recorded releases this month so RSS can enrich missing language tags cleanly
             existing_rows = await get_verified_ott_releases_for_month(ym)
@@ -5263,13 +5346,16 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                             if not ek or not _is_safe_entity_for_registry_or_rss(ek):
                                 continue
                             ver_yr = await _resolve_verified_ott_year(ttl, hl)
-                            # Keep confirmed Day-1 movies even if year lookup is empty on launch day
-                            display_ttl = _format_ott_title_with_year(ttl, ver_yr, max_len=30)
+                            if not _is_valid_ott_iso_date(use_dt):
+                                continue
+                            display_ttl = _format_ott_title_with_year(ttl, ver_yr, max_len=28)
+                            rss_rel_type = _classify_ott_release_type("", use_dt, hl)
+                            rss_src_tag = f"{src} · {rss_rel_type}" if rss_rel_type else src
                             await record_verified_ott_release(
                                 ek, ym, display_ttl, plat,
                                 ott_release_date=use_dt,
                                 og_language=hl_lang,
-                                source_name=src,
+                                source_name=rss_src_tag,
                                 evidence_url=lnk,
                                 verified_status="RELEASED",
                             )
