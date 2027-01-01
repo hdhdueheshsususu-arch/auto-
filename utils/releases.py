@@ -40,6 +40,7 @@ from config import (
     BRAND_NAME,
     TMDB_API_KEY,
     UPDATES_CHANNEL_ID,
+    WATCHMODE_API_KEY,
 )
 from database.db import (
     count_all_posted_updates,
@@ -5228,6 +5229,200 @@ async def _scan_tmdb_monthly_ott_releases(
     return added
 
 
+_WATCHMODE_BASE_URL = "https://api.watchmode.com/v1"
+_WATCHMODE_REGIONS = "IN,US,GB"
+
+
+def _normalize_watchmode_platform(source_name: str) -> str:
+    raw = re.sub(r"\s+", " ", (source_name or "").strip())
+    if not raw:
+        return ""
+    detected = _detect_platforms(raw)
+    if detected:
+        return detected.split(" / ")[0]
+    cleaned, _ = _clean_jw_platform_label(raw)
+    return cleaned or raw[:30]
+
+
+async def _scan_watchmode_monthly_ott_releases(
+    sess: aiohttp.ClientSession,
+    ym: str,
+    today: datetime.date,
+    force: bool = False,
+) -> int:
+    """Optional Watchmode API OTT scanner (enabled only when WATCHMODE_API_KEY env var is set).
+    - Respects a 1-hour quota guard so free Developer keys stay safely within monthly credits.
+    - Tries /v1/releases/ first (paid plans); automatically falls back to free-tier
+      /v1/list-titles/ + /v1/title/{id}/details/?append_to_response=sources on HTTP 402/403/404.
+    - Strictly keeps only verified streaming (sub/free) releases with date >= 2027-01-01.
+    - Never logs or leaks the API key."""
+    if not WATCHMODE_API_KEY or today < _MIN_NEWS_DATE:
+        return 0
+    now_ts = int(time.time())
+    last_wm = int((await get_bot_setting("last_watchmode_scan_at", "0")) or "0")
+    if not force and (now_ts - last_wm < 3600):
+        return 0
+    await set_bot_setting("last_watchmode_scan_at", str(now_ts))
+
+    month_start = datetime.date(today.year, today.month, 1)
+    if month_start < _MIN_NEWS_DATE:
+        month_start = _MIN_NEWS_DATE
+    start_iso = month_start.isoformat()
+    end_iso = today.isoformat()
+    start_compact = month_start.strftime("%Y%m%d")
+    end_compact = today.strftime("%Y%m%d")
+
+    existing_rows = await get_verified_ott_releases_for_month(ym)
+    existing_eks = {str(r.get("entity_key") or "") for r in existing_rows}
+    added = 0
+    use_free_fallback = False
+
+    # 1. Try /v1/releases/ (full release calendar on paid Watchmode plans)
+    try:
+        rel_url = (
+            f"{_WATCHMODE_BASE_URL}/releases/"
+            f"?apiKey={quote(WATCHMODE_API_KEY)}"
+            f"&start_date={start_iso}&end_date={end_iso}"
+            f"&regions={_WATCHMODE_REGIONS}&types=movie,tv_series&limit=50"
+        )
+        async with sess.get(rel_url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                for item in (data.get("releases") or []):
+                    ttl = str((item or {}).get("title") or "").strip()
+                    src_dt = str((item or {}).get("source_release_date") or "").strip()[:10]
+                    src_nm = str((item or {}).get("source_name") or "").strip()
+                    t_type = str((item or {}).get("type") or (item or {}).get("title_type") or "").lower()
+                    sn_num = (item or {}).get("season_number") or (item or {}).get("season")
+                    if not ttl or _is_non_cinema_item(ttl):
+                        continue
+                    if not _is_valid_ott_iso_date(src_dt) or src_dt > end_iso or not src_dt.startswith(ym):
+                        continue
+                    plat = _normalize_watchmode_platform(src_nm)
+                    if not plat:
+                        continue
+                    is_series = t_type in ("tv_series", "tv_miniseries", "tv_special", "tv_movie")
+                    if is_series and sn_num:
+                        ttl = f"{ttl} S{sn_num}"
+                    ek = _canonical_entity_key(ttl)
+                    if not ek or not _is_safe_entity_for_registry_or_rss(ek):
+                        continue
+                    display_ttl = _format_ott_title_with_year(ttl, src_dt[:4], max_len=28)
+                    src_tag = "Watchmode · [Series]" if is_series else "Watchmode"
+                    await record_verified_ott_release(
+                        ek, ym, display_ttl, plat,
+                        ott_release_date=src_dt,
+                        og_language="",
+                        source_name=src_tag,
+                        evidence_url=f"https://www.watchmode.com/title/{(item or {}).get('id') or ''}",
+                        verified_status="RELEASED",
+                    )
+                    added += 1
+                logger.info("Watchmode /v1/releases scan (%s): recorded=%s", ym, added)
+                return added
+            if resp.status in (402, 403, 404):
+                logger.info("Watchmode /v1/releases unavailable on current plan (HTTP %s); using free-tier /v1/list-titles fallback.", resp.status)
+                use_free_fallback = True
+            elif resp.status == 401:
+                logger.warning("Watchmode API key rejected (HTTP 401). Check WATCHMODE_API_KEY in Render Environment Variables.")
+                return 0
+            elif resp.status == 429:
+                logger.warning("Watchmode rate limit (HTTP 429); will retry on next hourly cycle.")
+                return 0
+            else:
+                logger.debug("Watchmode /v1/releases HTTP %s", resp.status)
+                return 0
+    except Exception as exc:
+        logger.debug("Watchmode /v1/releases error: %s", type(exc).__name__)
+        return 0
+
+    if not use_free_fallback:
+        return added
+
+    # 2. Free-tier fallback: /v1/list-titles/ (1 credit) + up to 5 uncached title detail/source calls
+    try:
+        list_url = (
+            f"{_WATCHMODE_BASE_URL}/list-titles/"
+            f"?apiKey={quote(WATCHMODE_API_KEY)}"
+            f"&types=movie,tv_series"
+            f"&release_date_start={start_compact}&release_date_end={end_compact}"
+            f"&regions={_WATCHMODE_REGIONS}&sort_by=release_date_desc&limit=12"
+        )
+        async with sess.get(list_url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+            if resp.status != 200:
+                if resp.status == 401:
+                    logger.warning("Watchmode API key rejected (HTTP 401). Check WATCHMODE_API_KEY.")
+                elif resp.status == 429:
+                    logger.warning("Watchmode rate limit (HTTP 429) on /v1/list-titles.")
+                return 0
+            ldata = await resp.json()
+        titles = ldata.get("titles") or []
+        detail_calls = 0
+        for row in titles:
+            if detail_calls >= 5:
+                break
+            wid = (row or {}).get("id")
+            ttl = str((row or {}).get("title") or "").strip()
+            t_type = str((row or {}).get("type") or "").lower()
+            ry = str((row or {}).get("year") or "").strip()
+            if not wid or not ttl or _is_non_cinema_item(ttl):
+                continue
+            ek = _canonical_entity_key(ttl)
+            if not ek or not _is_safe_entity_for_registry_or_rss(ek) or ek in existing_eks:
+                continue
+            detail_calls += 1
+            det_url = (
+                f"{_WATCHMODE_BASE_URL}/title/{wid}/details/"
+                f"?apiKey={quote(WATCHMODE_API_KEY)}"
+                f"&append_to_response=sources&regions={_WATCHMODE_REGIONS}"
+            )
+            async with sess.get(det_url, timeout=aiohttp.ClientTimeout(total=10)) as dresp:
+                if dresp.status != 200:
+                    continue
+                det = await dresp.json()
+            rel_dt = str(det.get("release_date") or "").strip()[:10]
+            if not _is_valid_ott_iso_date(rel_dt) or rel_dt > end_iso or not rel_dt.startswith(ym):
+                continue
+            sources = det.get("sources") or []
+            # Require actual streaming offer (sub/free); skip rent/buy-only titles
+            stream_offers = [s for s in sources if str((s or {}).get("type") or "").lower() in ("sub", "free")]
+            if not stream_offers:
+                continue
+            best_plat = ""
+            best_rank = 999
+            for so in stream_offers:
+                cand_plat = _normalize_watchmode_platform(str((so or {}).get("name") or ""))
+                if not cand_plat:
+                    continue
+                rk = _ott_platform_rank(cand_plat)
+                if rk < best_rank:
+                    best_rank = rk
+                    best_plat = cand_plat
+            if not best_plat:
+                continue
+            orig_lang = str(det.get("original_language") or "").strip().lower()
+            if orig_lang not in ("ml", "ta", "te", "kn", "hi", "en", "ko"):
+                orig_lang = ""
+            is_series = t_type in ("tv_series", "tv_miniseries", "tv_special", "tv_movie")
+            yr_s = ry if re.fullmatch(r"(?:19|20)\d{2}", ry) else rel_dt[:4]
+            display_ttl = _format_ott_title_with_year(ttl, yr_s, max_len=28)
+            src_tag = "Watchmode · [Series]" if is_series else "Watchmode"
+            await record_verified_ott_release(
+                ek, ym, display_ttl, best_plat,
+                ott_release_date=rel_dt,
+                og_language=orig_lang,
+                source_name=src_tag,
+                evidence_url=f"https://www.watchmode.com/title/{wid}",
+                verified_status="RELEASED",
+            )
+            existing_eks.add(ek)
+            added += 1
+        logger.info("Watchmode free-tier OTT scan (%s): recorded=%s (details=%s)", ym, added, detail_calls)
+    except Exception as exc:
+        logger.debug("Watchmode free-tier fallback error: %s", type(exc).__name__)
+    return added
+
+
 async def run_monthly_news_cleanup(bot: Bot, force: bool = False) -> tuple[bool, str]:
     """1) One-time automatic cleanup on redeploy when today >= 2027-01-01: remove ALL tracked
     pre-2027 regular news posts from Telegram and unpin any old pre-2027 report.
@@ -5344,6 +5539,7 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                 await set_bot_setting("last_jw_scan_at", str(now_jw))
                 if need_jw_full:
                     await set_bot_setting("last_jw_backfill_ym", f"{ym}:v6")
+            await _scan_watchmode_monthly_ott_releases(sess, ym, today, force=force)
             await _scan_tmdb_monthly_ott_releases(sess, ym, today)
             # Build lookup of already-recorded releases this month so RSS can enrich missing language tags cleanly
             existing_rows = await get_verified_ott_releases_for_month(ym)
@@ -5672,8 +5868,9 @@ async def get_ott_releases_dm_pages(force_refresh: bool = False) -> list[str]:
             async with aiohttp.ClientSession() as sess:
                 await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=(not released or force_refresh))
                 await set_bot_setting("last_jw_scan_at", str(now_jw))
+                await _scan_watchmode_monthly_ott_releases(sess, ym, today, force=force_refresh)
         except Exception as exc:
-            logger.debug("DM /ottreleases JustWatch refresh skip: %s", exc)
+            logger.debug("DM /ottreleases refresh skip: %s", exc)
         released = await get_verified_ott_releases_for_month(ym)
 
     verified_rel = [r for r in released if _is_valid_ott_iso_date(str(r.get("ott_release_date") or ""))]
