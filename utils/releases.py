@@ -1008,6 +1008,7 @@ _RELIABLE_SOURCE_RE = re.compile(
     r"the\s+guardian|new\s+york\s+times|the\s+hindu|indian\s+express|times\s+of\s+india|hindustan\s+times|ndtv|"
     r"film\s+companion|pinkvilla|bollywood\s+hungama|cinema\s+express|ottplay|binged|what's\s+on\s+netflix|whats-on-netflix|tudum|justwatch|mathrubhumi|manorama|onmanorama|"
     r"news18|mint|india\s+today|koimoi|sacnilk|galatta|123telugu|gulte|greatandhra|tmdb|official|"
+    r"economic\s+times|the\s+week|esquire\s+india|moneycontrol|hans\s+india|medianews4u|mediabrief|adgully|news9live|"
     r"netflix|prime\s+video|amazon|jiohotstar|hotstar|disney|sonyliv|zee5|apple\s+tv|warner\s+bros|sony\s+pictures|"
     r"universal|paramount|a24|hombale|lyca|mythri|sun\s+pictures|dharma|yash\s+raj"
     r")\b",
@@ -4653,7 +4654,7 @@ def _clean_jw_platform_label(clear_name: str, short_name: str = "") -> tuple[str
     low = raw.lower()
     sn = (short_name or "").strip().lower()
     # Skip noisy ad/live bundle channels when better services exist
-    skip_tokens = ("docustream", "howdy", "philo", "fubotv", "anime times", "danime", "my theater plus", "with ads", "standard with ads")
+    skip_tokens = ("docustream", "howdy", "philo", "fubotv", "anime times", "danime", "my theater plus", "with ads", "standard with ads", "roku premium channel", "apple tv channel")
     mapping: tuple[tuple[tuple[str, ...], str, int], ...] = (
         (("netflix",), "Netflix", 0),
         (("amazon prime video", "prime video"), "Prime Video", 1),
@@ -4665,23 +4666,23 @@ def _clean_jw_platform_label(clear_name: str, short_name: str = "") -> tuple[str
         (("aha",), "Aha", 7),
         (("saina play",), "Saina Play", 8),
         (("disney plus", "disney+", "disneynow"), "Disney+", 9),
-        (("apple tv",), "Apple TV+", 10),
-        (("hbo max", "max"), "Max", 11),
-        (("paramount plus", "paramount+"), "Paramount+", 12),
-        (("peacock",), "Peacock", 13),
-        (("hulu",), "Hulu", 14),
-        (("lionsgate play",), "Lionsgate Play", 15),
-        (("hoichoi",), "Hoichoi", 16),
-        (("crunchyroll",), "Crunchyroll", 17),
-        (("shudder",), "Shudder", 18),
-        (("starz",), "Starz", 19),
+        (("hbo max", "max"), "Max", 10),
+        (("paramount plus", "paramount+"), "Paramount+", 11),
+        (("peacock",), "Peacock", 12),
+        (("hulu",), "Hulu", 13),
+        (("lionsgate play",), "Lionsgate Play", 14),
+        (("hoichoi",), "Hoichoi", 15),
+        (("crunchyroll",), "Crunchyroll", 16),
+        (("shudder",), "Shudder", 17),
+        (("starz",), "Starz", 18),
+        (("apple tv",), "Apple TV+", 19),
         (("mubi",), "MUBI", 20),
         (("u-next",), "U-NEXT", 21),
         (("wavve",), "wavve", 22),
         (("watcha",), "Watcha", 23),
         (("viki",), "Viki", 24),
     )
-    if sn in ("pva", "nfa"):
+    if sn in ("pva", "nfa") or "apple tv channel" in low or "roku premium channel" in low:
         return "", 99
     for keys, label, rank in mapping:
         if any(k in low for k in keys):
@@ -4736,8 +4737,8 @@ def _build_monthly_ott_table_text(month_label: str, releases: list[dict], update
             )
         )
 
-    # Per-section initial caps so ALL 6 language sections fit comfortably inside 4096 chars
-    caps: dict[str, int] = {"ml": 15, "ta": 15, "en": 16, "hi": 15, "kn": 12, "te": 15, "other": 10}
+    # Per-section initial caps using Telegram's full ~4000-char budget cleanly (auto-trimmed below if exceeded)
+    caps: dict[str, int] = {"ml": 25, "ta": 25, "en": 30, "hi": 25, "kn": 20, "te": 25, "other": 35}
 
     def _render(cur_caps: dict[str, int]) -> tuple[str, int]:
         shown = 0
@@ -4974,7 +4975,61 @@ _WORLDWIDE_OTT_SCAN_URLS: tuple[str, ...] = (
     "https://news.google.com/rss/search?q=(site:ottplay.com+OR+site:binged.com)+(%22now+streaming%22+OR+%22streaming+on%22+OR+%22OTT+released%22+OR+%22out+now%22+OR+%22available+to+stream%22)+-game+-gaming+-GTA&hl=en-IN&gl=IN&ceid=IN:en",
     # 6. Dedicated Global OTT Outlets (What's on Netflix, Tudum, Variety, Deadline)
     "https://news.google.com/rss/search?q=(site:whats-on-netflix.com+OR+site:netflix.com/tudum+OR+site:variety.com+OR+site:deadline.com)+(%22now+streaming%22+OR+%22streaming+now%22+OR+%22available+to+stream%22+OR+%22released+on+Netflix%22+OR+%22now+available+on%22)+-game+-gaming+-GTA&hl=en-US&gl=US&ceid=US:en",
+    # 7. Fast Day-1 Indian regional OTT drops (Malayalam, Tamil, Telugu, Kannada, Hindi — catches JioHotstar/Aha/ManoramaMAX ahead of JustWatch lag!)
+    "https://news.google.com/rss/search?q=when:7d+(%22to+premiere+on%22+OR+%22to+stream+on%22+OR+%22streaming+from%22+OR+%22now+streaming+on%22)+(JioHotstar+OR+Hotstar+OR+Netflix+OR+%22Prime+Video%22+OR+SonyLIV+OR+ZEE5+OR+Aha+OR+%22Sun+NXT%22+OR+ManoramaMAX+OR+%22Saina+Play%22)+-game+-gaming+-GTA+-week+-weekend&hl=en-IN&gl=IN&ceid=IN:en",
+    # 8. Fast Day-1 Indian language-explicit OTT headlines (enriches exact ml/ta/te/kn/hi language labels!)
+    "https://news.google.com/rss/search?q=when:7d+(Malayalam+OR+Tamil+OR+Telugu+OR+Kannada+OR+Hindi)+(%22OTT+release%22+OR+%22now+streaming%22+OR+%22streaming+on%22+OR+%22to+stream+on%22)+-game+-gaming+-GTA+-week+-weekend&hl=en-IN&gl=IN&ceid=IN:en",
 )
+
+_OTT_PREMIERE_DATE_RE = re.compile(
+    r"\b(?:from|on|starting|begins?(?:\s+streaming)?\s+(?:on|from))\s+"
+    r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(20\d{2}))?\b",
+    re.IGNORECASE,
+)
+_OTT_PREMIERE_VERB_RE = re.compile(
+    r"\b(?:to\s+(?:premiere|stream|release)|streaming|now\s+streaming|begins?\s+streaming|releases?|arrives?)\s+(?:on|from)\s+",
+    re.IGNORECASE,
+)
+
+
+def _extract_explicit_ott_release_date(headline: str, today: datetime.date) -> str:
+    """Extract an explicit OTT release date (YYYY-MM-DD) from a premiere headline ONLY when
+    _MIN_NEWS_DATE <= release_date <= today and in the same target month (never future or pre-2027!)."""
+    ym = today.strftime("%Y-%m")
+    for m in _OTT_PREMIERE_DATE_RE.finditer(headline or ""):
+        mo = _OTT_MONTH_MAP.get(m.group(1).lower(), 0)
+        dy = int(m.group(2))
+        yr = int(m.group(3)) if m.group(3) else today.year
+        if not mo:
+            continue
+        try:
+            dt = datetime.date(yr, mo, dy)
+        except ValueError:
+            continue
+        if _MIN_NEWS_DATE <= dt <= today and dt.strftime("%Y-%m") == ym:
+            return dt.isoformat()
+    return ""
+
+
+def _extract_ott_title_from_premiere(headline: str) -> str:
+    """Extract clean movie title from quoted or leading premiere headlines like
+    "Jayasurya-starrer Malayalam thriller 'Mayan: Chapter 1' to stream on JioHotstar from January 1"."""
+    hl = re.sub(r"\s+", " ", (headline or "").strip())
+    # 1. Prefer explicitly single/curly-quoted movie title when present
+    m_q = re.search(r"['‘’“”\x22]([A-Za-z0-9][A-Za-z0-9 :&.,!?'-]{1,55})['‘’“”\x22]", hl)
+    if m_q:
+        cand = m_q.group(1).strip(" -–—:,.!?")
+        if len(cand) >= 2 and not re.search(r"\b(ott|january|february|netflix|hotstar|prime|video)\b", cand, re.I):
+            return cand
+    # 2. Direct '<TITLE> Now Streaming on <Platform>' / '<TITLE> Streaming Now' phrasing (e.g. BALA 369)
+    m_ns = re.match(r"^([A-Za-z0-9][A-Za-z0-9 :&.,!?'-]{1,50}?)(?:\s*\([^)]{1,30}\))?\s+(?:is\s+)?(?:now\s+streaming|streaming\s+now|out\s+now|releases?\s+on|to\s+(?:stream|premiere)\s+on)\b", hl, re.I)
+    if m_ns:
+        cand = m_ns.group(1).strip(" -–—:,.!?")
+        if len(cand) >= 2 and not re.search(r"\b(ott|movies?|shows?|releases?|week|weekend|friday|latest|new)\b", cand, re.I):
+            return cand
+    # 3. Fallback to existing _extract_movie_query
+    return _extract_movie_query(hl)
 
 _TMDB_OTT_REGIONS: tuple[str, ...] = ("IN", "US", "GB", "KR", "JP")
 
@@ -5137,26 +5192,26 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
     # Worldwide keyless JustWatch + optional TMDB + Google News RSS & Dedicated OTT outlets scan (all strictly >= 2027-01-01!)
     try:
         jw_backfill_ym = (await get_bot_setting("last_jw_backfill_ym", "")).strip()
-        need_jw_full = (jw_backfill_ym != f"{ym}:v2") or force or (not existing)
+        need_jw_full = (jw_backfill_ym != f"{ym}:v3") or force or (not existing)
         async with aiohttp.ClientSession() as sess:
             await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=need_jw_full)
             if need_jw_full:
-                await set_bot_setting("last_jw_backfill_ym", f"{ym}:v2")
+                await set_bot_setting("last_jw_backfill_ym", f"{ym}:v3")
             await _scan_tmdb_monthly_ott_releases(sess, ym, today)
+            # Build lookup of already-recorded releases this month so RSS can enrich missing language tags cleanly
+            existing_rows = await get_verified_ott_releases_for_month(ym)
+            existing_by_ek: dict[str, dict] = {str(r.get("entity_key") or ""): r for r in existing_rows}
             for scan_url in _WORLDWIDE_OTT_SCAN_URLS:
                 try:
                     async with sess.get(scan_url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                         if resp.status != 200:
                             continue
                         root = ET.fromstring(await resp.read())
-                        for item in root.findall(".//item")[:25]:
+                        for item in root.findall(".//item")[:40]:
                             raw_t = (item.findtext("title") or "").strip()
                             lnk = (item.findtext("link") or "").strip()
                             pdt = (item.findtext("pubDate") or "").strip()
                             if not raw_t or not lnk:
-                                continue
-                            pd_ok, _, pd_iso = _validate_news_pub_date(pdt)
-                            if not pd_ok or not pd_iso.startswith(ym):
                                 continue
                             src = _extract_source_name(raw_t)
                             if _extract_source_tier(src, lnk) not in ("official", "reliable"):
@@ -5164,31 +5219,61 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
                             hl = _strip_source_suffix(unescape(raw_t))
                             if _is_non_cinema_item(hl):
                                 continue
-                            if not (_OTT_RELEASED_RE.search(hl) or _OTT_TABLE_RELEASED_RE.search(hl)):
+                            m_hl_lang = _OTT_HEADLINE_LANG_RE.search(hl)
+                            hl_lang = _OTT_LANG_ALIASES.get(m_hl_lang.group(1).lower(), "") if m_hl_lang else ""
+                            # Parse article pubDate AND explicit Day-1 premiere date in headline
+                            pd_ok, _, pd_iso = _validate_news_pub_date(pdt)
+                            explicit_dt = _extract_explicit_ott_release_date(hl, today)
+                            # Allow language enrichment for an already-verified release this month (e.g. Alias Rukmini -> Telugu)
+                            if hl_lang:
+                                cand_t = _extract_ott_title_from_premiere(hl)
+                                if cand_t:
+                                    cand_ek = _canonical_entity_key(cand_t)
+                                    prev = existing_by_ek.get(cand_ek)
+                                    if prev and not str(prev.get("og_language") or "").strip():
+                                        await record_verified_ott_release(
+                                            cand_ek, ym, str(prev.get("title") or ""), str(prev.get("platform") or ""),
+                                            ott_release_date=str(prev.get("ott_release_date") or ""),
+                                            og_language=hl_lang,
+                                            source_name=str(prev.get("source_name") or src),
+                                            evidence_url=str(prev.get("evidence_url") or lnk),
+                                            verified_status="RELEASED",
+                                        )
+                                        prev["og_language"] = hl_lang
+                            # Determine verified OTT release date:
+                            # (A) Explicit release date inside headline with 2027-01-01 <= dt <= today (catches Day-1 releases even if announced Dec 28-31!)
+                            # (B) Otherwise strictly require article pubDate >= 2027-01-01 in this month + released phrasing.
+                            is_now_rel = bool(_OTT_RELEASED_RE.search(hl) or _OTT_TABLE_RELEASED_RE.search(hl))
+                            is_confirmed_day1 = bool(explicit_dt and _OTT_PREMIERE_VERB_RE.search(hl))
+                            if is_confirmed_day1:
+                                use_dt = explicit_dt
+                            elif is_now_rel and pd_ok and pd_iso.startswith(ym) and _matches_target_ott_month(hl, pd_iso, ym):
+                                use_dt = pd_iso
+                            else:
                                 continue
-                            if _OTT_TABLE_NOT_RELEASED_RE.search(hl):
+                            if not is_confirmed_day1 and _OTT_TABLE_NOT_RELEASED_RE.search(hl):
                                 continue
-                            if not _matches_target_ott_month(hl, pd_iso, ym):
+                            if re.search(r"\b(week|weekend|top\s+\d+|best\s+\w+\s+ott|pending|upcoming)\b", hl, re.I):
                                 continue
                             plat = _detect_platforms(hl)
-                            ttl = _extract_movie_query(hl)
+                            ttl = _extract_ott_title_from_premiere(hl)
                             if not plat or not ttl:
                                 continue
                             ek = _canonical_entity_key(ttl)
                             if not ek or not _is_safe_entity_for_registry_or_rss(ek):
                                 continue
                             ver_yr = await _resolve_verified_ott_year(ttl, hl)
+                            # Keep confirmed Day-1 movies even if year lookup is empty on launch day
                             display_ttl = _format_ott_title_with_year(ttl, ver_yr, max_len=30)
-                            m_hl_lang = _OTT_HEADLINE_LANG_RE.search(hl)
-                            hl_lang = _OTT_LANG_ALIASES.get(m_hl_lang.group(1).lower(), "") if m_hl_lang else ""
                             await record_verified_ott_release(
                                 ek, ym, display_ttl, plat,
-                                ott_release_date=pd_iso,
+                                ott_release_date=use_dt,
                                 og_language=hl_lang,
                                 source_name=src,
                                 evidence_url=lnk,
                                 verified_status="RELEASED",
                             )
+                            existing_by_ek[ek] = {"entity_key": ek, "title": display_ttl, "platform": plat, "ott_release_date": use_dt, "og_language": hl_lang}
                 except Exception as inner_exc:
                     logger.debug("Worldwide OTT feed skip: %s", inner_exc)
     except Exception as exc:
