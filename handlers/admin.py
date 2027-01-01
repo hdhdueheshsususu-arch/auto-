@@ -429,6 +429,28 @@ async def cmd_top_cinephiles(message: Message) -> None:
     await send_leaderboard(message)
 
 
+@router.message(Command("ottrelases", "ottreleases", "ottlist", ignore_case=True))
+async def cmd_ott_releases_dm(message: Message) -> None:
+    """Public member DM command: show verified 2027+ OTT releases (released + upcoming) with platforms in monospace."""
+    from utils.releases import get_ott_releases_dm_pages
+    status = await message.answer("<pre>Researching verified 2027 OTT releases across all official platforms…</pre>")
+    try:
+        pages = await get_ott_releases_dm_pages(force_refresh=False)
+    except Exception as exc:
+        logger.warning("DM /ottreleases failed: %s", exc)
+        await status.edit_text("<pre>Could not fetch OTT list right now. Please try again in a moment.</pre>")
+        return
+    if not pages:
+        await status.edit_text("<pre>No verified 2027 OTT releases found yet.</pre>")
+        return
+    try:
+        await status.edit_text(pages[0], disable_web_page_preview=True)
+    except Exception:
+        await message.answer(pages[0], disable_web_page_preview=True)
+    for extra in pages[1:]:
+        await message.answer(extra, disable_web_page_preview=True)
+
+
 @router.message(Command("setannouncement"))
 async def cmd_set_announcement(message: Message, command: CommandObject) -> None:
     # In bot DM: always open Select Your Group first!
