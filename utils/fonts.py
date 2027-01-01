@@ -76,6 +76,7 @@ def help_text() -> str:
         f"{DIVIDER}\n"
         f"<blockquote><b>{fmt('Cinema Discovery & Profile')}</b>\n"
         f"/profile — {fmt('Animated DP Cinema Passport & rank')}\n"
+        f"/ottreleases — {fmt('Verified 2027 OTT releases & platforms')}\n"
         f"/pick — {fmt('Tonight’s surprise movie roulette')}\n"
         f"/mood — {fmt('Discover films by mood')}\n"
         f"/top — {fmt('Top Cinephiles leaderboard')}</blockquote>\n\n"
