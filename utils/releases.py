@@ -1009,6 +1009,7 @@ _RELIABLE_SOURCE_RE = re.compile(
     r"film\s+companion|pinkvilla|bollywood\s+hungama|cinema\s+express|ottplay|binged|what's\s+on\s+netflix|whats-on-netflix|tudum|justwatch|mathrubhumi|manorama|onmanorama|"
     r"news18|mint|india\s+today|koimoi|sacnilk|galatta|123telugu|gulte|greatandhra|tmdb|official|"
     r"economic\s+times|the\s+week|esquire\s+india|moneycontrol|hans\s+india|medianews4u|mediabrief|adgully|news9live|"
+    r"telegraph\s+india|deccan\s+herald|indian\s+television|the\s+news\s+mill|new\s+indian\s+express|"
     r"netflix|prime\s+video|amazon|jiohotstar|hotstar|disney|sonyliv|zee5|apple\s+tv|warner\s+bros|sony\s+pictures|"
     r"universal|paramount|a24|hombale|lyca|mythri|sun\s+pictures|dharma|yash\s+raj"
     r")\b",
@@ -1221,13 +1222,23 @@ _OTT_PLATFORMS = [
     ("Prime Video", ("prime video", "amazon prime", "amazon prime video")),
     ("SonyLIV", ("sonyliv", "sony liv")),
     ("ZEE5", ("zee5", "zee 5")),
-    ("Apple TV+", ("apple tv+", "apple tv plus", "apple tv")),
-    ("Max", ("hbo max", " max ")),
-    ("Hulu", ("hulu",)),
-    ("Aha", ("aha video", "aha")),
     ("Sun NXT", ("sun nxt", "sunnxt")),
     ("ManoramaMAX", ("manoramamax", "manorama max")),
+    ("Aha", ("aha video", " aha ", "on aha", "aha telugu", "aha tamil")),
+    ("Apple TV+", ("apple tv+", "apple tv plus", "apple tv")),
+    ("Disney+", ("disney+", "disney plus")),
+    ("Max", ("hbo max", " max ")),
+    ("Hulu", ("hulu",)),
     ("Lionsgate Play", ("lionsgate play",)),
+    ("Saina Play", ("saina play",)),
+    ("Simply South", ("simply south",)),
+    ("ETV Win", ("etv win",)),
+    ("Hoichoi", ("hoichoi",)),
+    ("Chaupal", ("chaupal",)),
+    ("Stage", (" stage ott", "on stage app")),
+    ("Crunchyroll", ("crunchyroll",)),
+    ("Viki", ("rakuten viki", " on viki", " viki ")),
+    ("TVING", ("tving",)),
     ("MUBI", ("mubi",)),
     ("Peacock", ("peacock",)),
     ("Paramount+", ("paramount+", "paramount plus")),
@@ -5127,8 +5138,8 @@ def _extract_ott_title_from_premiere(headline: str) -> str:
     """Extract clean movie title from quoted or leading premiere headlines like
     "Jayasurya-starrer Malayalam thriller 'Mayan: Chapter 1' to stream on JioHotstar from January 1"."""
     hl = re.sub(r"\s+", " ", (headline or "").strip())
-    # 1. Prefer explicitly single/curly-quoted movie title when present
-    m_q = re.search(r"['‘’“”\x22]([A-Za-z0-9][A-Za-z0-9 :&.,!?'-]{1,55})['‘’“”\x22]", hl)
+    # 1. Prefer explicitly quoted movie title (skip possessive apostrophes like "Tanwar's 'Baawri'")
+    m_q = re.search(r"(?<![A-Za-z])['‘’“”\x22]([A-Za-z0-9][A-Za-z0-9 :&.,!?\-]{1,55})['‘’“”\x22]", hl)
     if m_q:
         cand = m_q.group(1).strip(" -–—:,.!?")
         if len(cand) >= 2 and not re.search(r"\b(ott|january|february|netflix|hotstar|prime|video)\b", cand, re.I):
@@ -5504,6 +5515,248 @@ async def post_monthly_ott_release_report(bot: Bot, force: bool = False) -> tupl
     except Exception as exc:
         logger.warning("Monthly OTT list send failed: %s", exc)
         return False, f"Failed: {exc}"
+
+
+_UPCOMING_OTT_2027_SCAN_URLS: tuple[str, ...] = (
+    # Confirmed upcoming 2027 OTT announcements across ALL major Indian & global official platforms
+    "https://news.google.com/rss/search?q=when:14d+(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+Hotstar+OR+SonyLIV+OR+ZEE5+OR+%22Sun+NXT%22+OR+ManoramaMAX+OR+aha)+(%22to+premiere+on%22+OR+%22to+stream+on%22+OR+%22to+stream+from%22+OR+%22OTT+release+date%22+OR+%22releases+on%22)+(January+OR+February+OR+March+OR+2027)+-game+-gaming+-week+-weekend&hl=en-IN&gl=IN&ceid=IN:en",
+    "https://news.google.com/rss/search?q=when:14d+(Malayalam+OR+Tamil+OR+Telugu+OR+Kannada+OR+Hindi)+(%22OTT+release+date%22+OR+%22to+premiere+on%22+OR+%22to+stream+on%22+OR+%22streaming+from%22)+(Netflix+OR+%22Prime+Video%22+OR+JioHotstar+OR+SonyLIV+OR+ZEE5+OR+%22Sun+NXT%22+OR+ManoramaMAX+OR+aha+OR+%22Saina+Play%22)+-game+-gaming+-week+-weekend&hl=en-IN&gl=IN&ceid=IN:en",
+    "https://news.google.com/rss/search?q=when:14d+(%22to+premiere+on%22+OR+%22to+stream+on%22+OR+%22releases+on%22+OR+%22streaming+date%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Apple+TV%2B%22+OR+%22Disney%2B%22+OR+Hulu+OR+Max+OR+%22Paramount%2B%22+OR+Peacock)+(January+OR+February+OR+March+OR+2027)+-game+-gaming+-week+-weekend&hl=en-US&gl=US&ceid=US:en",
+    "https://news.google.com/rss/search?q=when:14d+(Korean+OR+%22K-drama%22+OR+Kdrama+OR+%22web+series%22)+(%22to+premiere+on%22+OR+%22to+stream+on%22+OR+%22releases+on%22)+(Netflix+OR+%22Prime+Video%22+OR+%22Disney%2B%22+OR+JioHotstar+OR+Viki+OR+TVING+OR+SonyLIV+OR+ZEE5)+-game+-gaming+-week+-weekend&hl=en-IN&gl=IN&ceid=IN:en",
+)
+
+_UPCOMING_OTT_DATE_RE = re.compile(
+    r"\b(?:on|from|starting|releases?\s+on|premieres?\s+on|streams?\s+(?:on|from))\s+"
+    r"(?:"
+    r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(20\d{2}))?"
+    r"|"
+    r"(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s*(20\d{2}))?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_UPCOMING_OTT_CACHE: dict[str, object] = {"ts": 0, "items": []}
+
+
+def _extract_upcoming_2027_ott_date(
+    headline: str,
+    today: datetime.date,
+    pub_dt: datetime.date | None = None,
+) -> str:
+    """Strictly extract a CONFIRMED upcoming OTT release date (YYYY-MM-DD) ONLY when
+    dt > today and dt.year >= 2027. Uses article pub_dt to reject undated Dec 2026 drops
+    (e.g. 'from December 25' published Dec 22, 2026) instead of shifting them to Dec 2027!"""
+    hl = headline or ""
+    if re.search(r"\b(rumou?r|expected|likely|reportedly|might|may\s+release|could\s+release|speculat|tentative|tba|soon|soon\s+on|in\s+talks)\b", hl, re.I):
+        return ""
+    for m in _UPCOMING_OTT_DATE_RE.finditer(hl):
+        if m.group(1):
+            mo = _OTT_MONTH_MAP.get(m.group(1).lower(), 0)
+            dy = int(m.group(2))
+            yr_raw = m.group(3)
+        else:
+            dy = int(m.group(4))
+            mo = _OTT_MONTH_MAP.get(m.group(5).lower(), 0)
+            yr_raw = m.group(6)
+        if not mo:
+            continue
+        if yr_raw:
+            yr = int(yr_raw)
+        elif pub_dt is not None:
+            # Anchor undated month/day to the article's real publication date:
+            # Dec 2026 article saying "Dec 25" => 2026 (reject!); "Jan 8" => 2027 (accept!).
+            yr = pub_dt.year
+            if pub_dt.month >= 10 and mo <= 6:
+                yr = pub_dt.year + 1
+        else:
+            # No explicit year and no article pubDate => reject (never guess!)
+            continue
+        if yr < 2027:
+            continue
+        try:
+            dt = datetime.date(yr, mo, dy)
+        except ValueError:
+            continue
+        if dt > today and dt.year >= 2027:
+            return dt.isoformat()
+    return ""
+
+
+async def _scan_upcoming_2027_ott_releases(today: datetime.date) -> list[dict]:
+    """Research confirmed upcoming 2027 OTT release announcements across Netflix, Prime Video,
+    JioHotstar / Disney+ Hotstar, SonyLIV, ZEE5, Sun NXT, ManoramaMAX, aha & other official OTTs.
+    Cached for 5 minutes so DM spam never hits RSS rate limits."""
+    now_ts = int(time.time())
+    cached_ts = int(_UPCOMING_OTT_CACHE.get("ts") or 0)
+    cached_items = _UPCOMING_OTT_CACHE.get("items") or []
+    if cached_items and (now_ts - cached_ts < 300):
+        return [dict(x) for x in cached_items if isinstance(x, dict)]
+
+    found: list[dict] = []
+    seen_ek: set[str] = set()
+    try:
+        async with aiohttp.ClientSession() as sess:
+            for url in _UPCOMING_OTT_2027_SCAN_URLS:
+                try:
+                    async with sess.get(url, headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                        if resp.status != 200:
+                            continue
+                        root = ET.fromstring(await resp.read())
+                        for item in root.findall(".//item")[:35]:
+                            raw_t = (item.findtext("title") or "").strip()
+                            lnk = (item.findtext("link") or "").strip()
+                            pdt_raw = (item.findtext("pubDate") or "").strip()
+                            if not raw_t or not lnk:
+                                continue
+                            src = _extract_source_name(raw_t)
+                            if _extract_source_tier(src, lnk) not in ("official", "reliable"):
+                                continue
+                            hl = _strip_source_suffix(unescape(raw_t))
+                            if _is_non_cinema_item(hl):
+                                continue
+                            if re.search(r"\b(week|weekend|top\s+\d+|best\s+\w+|watchlist|picks?|roundup|what\s+to\s+watch|new\s+ott\s+releases|check\s+when|where\s+to\s+watch\s+.*\?)\b", hl, re.I):
+                                continue
+                            if not _OTT_PREMIERE_VERB_RE.search(hl) and not re.search(r"\b(ott\s+release\s+date|releases?\s+on|to\s+premiere|to\s+stream|streams?\s+from|streaming\s+from)\b", hl, re.I):
+                                continue
+                            pub_dt = _parse_pub_date(pdt_raw)
+                            up_dt = _extract_upcoming_2027_ott_date(hl, today, pub_dt=pub_dt)
+                            if not up_dt:
+                                continue
+                            plat = _detect_platforms(hl)
+                            if not plat:
+                                continue
+                            ttl = _extract_ott_title_from_premiere(hl)
+                            if not ttl or len(ttl) < 2:
+                                continue
+                            if re.search(r"\b(when|where|how|why|here\s+is|list\s+of|these|movies|shows|films)\b", ttl.lower()) and len(ttl.split()) > 3:
+                                continue
+                            ek = _canonical_entity_key(ttl)
+                            if not ek or not _is_safe_entity_for_registry_or_rss(ek) or ek in seen_ek:
+                                continue
+                            seen_ek.add(ek)
+                            m_hl_lang = _OTT_HEADLINE_LANG_RE.search(hl)
+                            hl_lang = _OTT_LANG_ALIASES.get(m_hl_lang.group(1).lower(), "") if m_hl_lang else ""
+                            display_ttl = _format_ott_title_with_year(ttl, "", max_len=28)
+                            found.append({
+                                "entity_key": ek,
+                                "title": display_ttl,
+                                "ott_release_date": up_dt,
+                                "platform": plat,
+                                "og_language": hl_lang,
+                                "source_name": src,
+                            })
+                except Exception as inner_exc:
+                    logger.debug("Upcoming 2027 OTT RSS skip: %s", inner_exc)
+    except Exception as exc:
+        logger.debug("Upcoming 2027 OTT scan error: %s", exc)
+
+    found.sort(key=lambda r: (str(r.get("ott_release_date") or ""), _ott_platform_rank(str(r.get("platform") or "")), str(r.get("title") or "").lower()))
+    _UPCOMING_OTT_CACHE["ts"] = now_ts
+    _UPCOMING_OTT_CACHE["items"] = found
+    return found
+
+
+async def get_ott_releases_dm_pages(force_refresh: bool = False) -> list[str]:
+    """Build pure Telegram <pre> monospace pages for the DM /ottrelases (/ottreleases) command.
+    Includes BOTH:
+    1) All verified RELEASED OTT titles (2027-01-01 -> today) grouped across the 9 ordered sections
+    2) All verified UPCOMING CONFIRMED 2027 OTT titles (> today, exact date + official platform)
+    Never includes pre-2027, old, undated, or guessed titles."""
+    today = _ist_today()
+    ym = today.strftime("%Y-%m")
+    released = await get_verified_ott_releases_for_month(ym)
+    now_jw = int(time.time())
+    last_jw = int((await get_bot_setting("last_jw_scan_at", "0")) or "0")
+    if force_refresh or not released or (now_jw - last_jw >= 180):
+        try:
+            async with aiohttp.ClientSession() as sess:
+                await _scan_justwatch_monthly_ott_releases(sess, ym, today, full_month=(not released or force_refresh))
+                await set_bot_setting("last_jw_scan_at", str(now_jw))
+        except Exception as exc:
+            logger.debug("DM /ottreleases JustWatch refresh skip: %s", exc)
+        released = await get_verified_ott_releases_for_month(ym)
+
+    verified_rel = [r for r in released if _is_valid_ott_iso_date(str(r.get("ott_release_date") or ""))]
+    rel_eks = {str(r.get("entity_key") or "") for r in verified_rel}
+    upcoming_raw = await _scan_upcoming_2027_ott_releases(today)
+    upcoming = [u for u in upcoming_raw if str(u.get("entity_key") or "") not in rel_eks]
+
+    buckets: dict[str, list[dict]] = {k: [] for k, _ in _OTT_LANG_SECTIONS}
+    for r in verified_rel:
+        raw_l = str(r.get("og_language") or "")
+        sn = str(r.get("source_name") or "")
+        lk = _normalize_ott_lang_key(raw_l)
+        if lk == "other" and ("[Series]" in sn or "SHOW_SEASON" in sn):
+            lk = "series"
+        buckets[lk].append(r)
+    for lk in buckets:
+        buckets[lk].sort(key=lambda r: (str(r.get("ott_release_date") or ""), _ott_platform_rank(str(r.get("platform") or "")), str(r.get("title") or "").lower()))
+
+    lang_short = {"ml": "Malayalam", "ta": "Tamil", "te": "Telugu", "kn": "Kannada", "hi": "Hindi", "en": "English", "ko": "Korean"}
+    header_title = "📺 OTT Releases 2027 (Verified)"
+    header_lines = [
+        header_title,
+        f"From 2027-01-01 · Updated: {today.isoformat()}",
+        DIVIDER,
+    ]
+    blocks: list[list[str]] = []
+
+    up_blk = [f"UPCOMING CONFIRMED 2027 ({len(upcoming)})"]
+    if not upcoming:
+        up_blk.append("• No newly-confirmed future dates yet…")
+    else:
+        for u in upcoming:
+            dt_s = _format_ott_short_date(str(u.get("ott_release_date") or ""))
+            ttl = _format_ott_title_with_year(str(u.get("title") or "").strip(), max_len=28)
+            plat = str(u.get("platform") or "").strip()
+            lang_s = lang_short.get(str(u.get("og_language") or "").lower(), "")
+            l_tag = f" [{lang_s}]" if lang_s else ""
+            up_blk.append(f"• {dt_s} | {ttl} - {plat}{l_tag}")
+    up_blk.append("")
+    blocks.append(up_blk)
+
+    blocks.append([f"RELEASED 2027 ({len(verified_rel)})", DIVIDER])
+    for key, heading in _OTT_LANG_SECTIONS:
+        items = buckets[key]
+        blk = [f"{heading} ({len(items)})"]
+        if not items:
+            blk.append("• Waiting for verified releases…")
+        else:
+            for r in items:
+                dt_s = _format_ott_short_date(str(r.get("ott_release_date") or ""))
+                ttl = _format_ott_title_with_year(str(r.get("title") or "").strip(), max_len=28)
+                plat = str(r.get("platform") or "").strip()
+                badge = _ott_type_badge_from_source(str(r.get("source_name") or ""))
+                blk.append(f"• {dt_s} | {ttl} - {plat}{badge}")
+        blk.append("")
+        blocks.append(blk)
+
+    footer_lines = [
+        f"Total: {len(verified_rel)} released + {len(upcoming)} upcoming · {BRAND_NAME}",
+        "Platforms: Netflix · Prime Video · JioHotstar · SonyLIV · ZEE5 · Sun NXT · ManoramaMAX · aha & more",
+    ]
+
+    def _wrap_pre(lines: list[str]) -> str:
+        return "<pre>" + escape("\n".join(lines)) + "</pre>"
+
+    pages: list[str] = []
+    cur_lines: list[str] = list(header_lines)
+    max_chunk = 3850
+    for blk in blocks:
+        if len(_wrap_pre(cur_lines + blk + footer_lines)) <= max_chunk:
+            cur_lines.extend(blk)
+            continue
+        for idx, ln in enumerate(blk):
+            if len(_wrap_pre(cur_lines + [ln])) > max_chunk and len(cur_lines) > 3:
+                pages.append(_wrap_pre(cur_lines))
+                cur_lines = [f"{header_title} (Cont.)", DIVIDER]
+                if idx > 0 and ln.startswith("•"):
+                    cur_lines.append(blk[0])
+            cur_lines.append(ln)
+    if cur_lines:
+        cur_lines.extend(footer_lines)
+        pages.append(_wrap_pre(cur_lines))
+    return pages[:4]
 
 
 async def post_monthly_roundup_to_channel(bot: Bot, force: bool = False) -> tuple[bool, str]:
