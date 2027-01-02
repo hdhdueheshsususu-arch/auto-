@@ -811,6 +811,13 @@ async def cmd_set_channel(message: Message, command: CommandObject) -> None:
             )
             return
         save_val = f"@{chat.username}" if getattr(chat, "username", None) else str(chat.id)
+        from utils.releases import is_autoforward_channel
+        if await is_autoforward_channel(str(chat.id)) or await is_autoforward_channel(save_val):
+            await message.answer(
+                f"⚠️ <b>{escape(chat.title or save_val)}</b> is connected for <b>Auto Forward</b>.\n"
+                f"News & OTT updates are strictly blocked on Auto Forward channels."
+            )
+            return
         await set_bot_setting("updates_channel_id", save_val)
         await set_bot_setting("autopost_enabled", "1")
         status_msg = await message.answer(
@@ -1081,7 +1088,7 @@ async def on_chat_join_request(event: ChatJoinRequest) -> None:
         logger.debug("Join request upsert_user skip user=%s: %s", user.id, exc)
 
 
-async def _resolve_channel_ref(message: Message, raw_arg: str) -> tuple[str, str, str | None]:
+async def _resolve_channel_ref(message: Message, raw_arg: str) -> tuple[str, str, str, str | None]:
     """Resolve a Source/Target channel from command arg (@username / -100id) OR replied forwarded channel post."""
     ref: str | int | None = None
     arg = (raw_arg or "").strip()
@@ -1101,13 +1108,14 @@ async def _resolve_channel_ref(message: Message, raw_arg: str) -> tuple[str, str
         if fwd_chat and getattr(fwd_chat, "id", None):
             ref = int(fwd_chat.id)
     if ref is None:
-        return "", "", "Provide a channel ID/username (e.g. <code>-1001234567890</code> or <code>@mychannel</code>) or reply to a forwarded message from that channel."
+        return "", "", "", "Provide a channel ID/username (e.g. <code>-1001234567890</code> or <code>@mychannel</code>) or reply to a forwarded message from that channel."
     try:
         chat = await message.bot.get_chat(ref)
         title = (getattr(chat, "title", None) or getattr(chat, "username", None) or str(chat.id)).strip()
-        return str(chat.id), title, None
+        uname = f"@{chat.username.lower()}" if getattr(chat, "username", None) else ""
+        return str(chat.id), title, uname, None
     except Exception as exc:
-        return "", "", f"Could not access channel (make sure bot is Admin in that channel): <code>{escape(str(exc))}</code>"
+        return "", "", "", f"Could not access channel (make sure bot is Admin in that channel): <code>{escape(str(exc))}</code>"
 
 
 async def render_autoforward_status() -> tuple[str, InlineKeyboardMarkup]:
@@ -1133,6 +1141,26 @@ async def render_autoforward_status() -> tuple[str, InlineKeyboardMarkup]:
                 callback_data="own:af_hidesender_toggle",
             ),
         ],
+        [
+            InlineKeyboardButton(
+                text="🔄  Swap 1 ⇄ 2",
+                callback_data="own:af_swap",
+            ),
+            InlineKeyboardButton(
+                text="♻️  Reset Both",
+                callback_data="own:af_clear_all",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🗑  Clear Source (1st)",
+                callback_data="own:af_clear_src",
+            ),
+            InlineKeyboardButton(
+                text="🗑  Clear Target (2nd)",
+                callback_data="own:af_clear_tgt",
+            ),
+        ],
         [InlineKeyboardButton(text=f"👑  {fmt('Open Owner Panel')}", callback_data="own:panel")],
     ])
     text = (
@@ -1146,30 +1174,51 @@ async def render_autoforward_status() -> tuple[str, InlineKeyboardMarkup]:
         f"<b>◈</b>  Hide Sender Name: <b>{'ON' if hs_on else 'OFF'}</b>\n"
         f"<b>◈</b>  Mode: <i>{mode_lbl}</i>\n"
         f"<b>◈</b>  Forwarded: <code>{ok_cnt}</code> · Failed: <code>{fail_cnt}</code>\n\n"
-        f"<i>Setup:</i>\n"
-        f"• <code>/setsource -100...</code> (or reply to forwarded post)\n"
-        f"• <code>/settarget -100...</code> (or reply to forwarded post)\n"
-        f"• <code>/forward on|off</code> · <code>/forward hidesender on|off</code> · <code>/forward clear</code>"
+        f"<i>Setup / Edit:</i>\n"
+        f"• <code>/setsource -100...</code> · <code>/settarget -100...</code>\n"
+        f"• <code>/forward swap</code> · <code>/forward clear source</code> · <code>/forward clear target</code> · <code>/forward clear</code>\n"
+        f"• <code>/forward on|off</code> · <code>/forward hidesender on|off</code>"
     )
     return text, kb
 
 
 async def _set_af_channel(message: Message, role: str, raw_arg: str) -> None:
-    cid, title, err = await _resolve_channel_ref(message, raw_arg)
+    cid, title, uname, err = await _resolve_channel_ref(message, raw_arg)
     if err:
         await message.answer(f"<b>⚠️ {err}</b>")
         return
-    other_key = "autoforward_target_id" if role == "source" else "autoforward_source_id"
-    other_id = (await get_bot_setting(other_key, "")).strip()
+    other_role = "target" if role == "source" else "source"
+    cur_id = (await get_bot_setting(f"autoforward_{role}_id", "")).strip()
+    cur_title = (await get_bot_setting(f"autoforward_{role}_title", "")).strip()
+    cur_uname = (await get_bot_setting(f"autoforward_{role}_uname", "")).strip()
+    other_id = (await get_bot_setting(f"autoforward_{other_role}_id", "")).strip()
+    swapped_note = ""
     if other_id and other_id == cid:
-        await message.answer("<b>⚠️ Source and Target cannot be the same channel!</b>")
-        return
+        if cur_id and cur_id != cid:
+            await set_bot_setting(f"autoforward_{other_role}_id", cur_id)
+            await set_bot_setting(f"autoforward_{other_role}_title", cur_title)
+            await set_bot_setting(f"autoforward_{other_role}_uname", cur_uname)
+            swapped_note = " <i>(Auto-swapped 1st ⇄ 2nd)</i>"
+        else:
+            await set_bot_setting(f"autoforward_{other_role}_id", "")
+            await set_bot_setting(f"autoforward_{other_role}_title", "")
+            await set_bot_setting(f"autoforward_{other_role}_uname", "")
+            await set_bot_setting("autoforward_enabled", "0")
+            swapped_note = f" <i>(Moved from {other_role} — set a new {other_role})</i>"
     await set_bot_setting(f"autoforward_{role}_id", cid)
     await set_bot_setting(f"autoforward_{role}_title", title)
+    await set_bot_setting(f"autoforward_{role}_uname", uname)
+    # Never allow an Auto Forward channel to stay linked as the News/OTT Updates Channel
+    unlinked_note = ""
+    cur_updates = (await get_bot_setting("updates_channel_id", "")).strip().lower()
+    if cur_updates and cur_updates in {cid.lower(), uname.lower()}:
+        await set_bot_setting("updates_channel_id", "")
+        await set_bot_setting("autopost_enabled", "0")
+        unlinked_note = "\n<i>🛑 Also unlinked from News/OTT Updates Channel so news will NEVER post here.</i>"
     text, kb = await render_autoforward_status()
     step_lbl = "1st — Source Channel" if role == "source" else "2nd — Target Channel"
     await message.answer(
-        f"<b>✅ Connected ({step_lbl}):</b> <code>{escape(title)}</code>\n\n{text}",
+        f"<b>✅ Connected ({step_lbl}):</b> <code>{escape(title)}</code>{swapped_note}{unlinked_note}\n\n{text}",
         reply_markup=kb,
     )
 
@@ -1228,12 +1277,37 @@ async def cmd_forward(message: Message, command: CommandObject) -> None:
                 await set_bot_setting("autoforward_hide_sender", "1")
             elif val in ("off", "disable", "0"):
                 await set_bot_setting("autoforward_hide_sender", "0")
+        elif sub in ("swap", "switch", "reverse"):
+            s_id = (await get_bot_setting("autoforward_source_id", "")).strip()
+            s_title = (await get_bot_setting("autoforward_source_title", "")).strip()
+            s_uname = (await get_bot_setting("autoforward_source_uname", "")).strip()
+            t_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+            t_title = (await get_bot_setting("autoforward_target_title", "")).strip()
+            t_uname = (await get_bot_setting("autoforward_target_uname", "")).strip()
+            await set_bot_setting("autoforward_source_id", t_id)
+            await set_bot_setting("autoforward_source_title", t_title)
+            await set_bot_setting("autoforward_source_uname", t_uname)
+            await set_bot_setting("autoforward_target_id", s_id)
+            await set_bot_setting("autoforward_target_title", s_title)
+            await set_bot_setting("autoforward_target_uname", s_uname)
         elif sub in ("clear", "reset", "disconnect"):
             await set_bot_setting("autoforward_enabled", "0")
-            await set_bot_setting("autoforward_source_id", "")
-            await set_bot_setting("autoforward_source_title", "")
-            await set_bot_setting("autoforward_target_id", "")
-            await set_bot_setting("autoforward_target_title", "")
+            which = rest.lower()
+            if which in ("source", "src", "1"):
+                await set_bot_setting("autoforward_source_id", "")
+                await set_bot_setting("autoforward_source_title", "")
+                await set_bot_setting("autoforward_source_uname", "")
+            elif which in ("target", "dest", "2"):
+                await set_bot_setting("autoforward_target_id", "")
+                await set_bot_setting("autoforward_target_title", "")
+                await set_bot_setting("autoforward_target_uname", "")
+            else:
+                await set_bot_setting("autoforward_source_id", "")
+                await set_bot_setting("autoforward_source_title", "")
+                await set_bot_setting("autoforward_source_uname", "")
+                await set_bot_setting("autoforward_target_id", "")
+                await set_bot_setting("autoforward_target_title", "")
+                await set_bot_setting("autoforward_target_uname", "")
     text, kb = await render_autoforward_status()
     await message.answer(text, reply_markup=kb)
 
