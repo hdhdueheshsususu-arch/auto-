@@ -768,36 +768,6 @@ async def cmd_import_users(message: Message, command: CommandObject) -> None:
     )
 
 
-# Track ordinary group messages for Auto Clean & 2s Member Delete fallback (must stay at the bottom of the router)
-@router.message(F.chat.type.in_({"group", "supergroup"}))
-async def track_group_message(message: Message) -> None:
-    group = await ensure_group(message.chat.id, message.chat.title or "Group")
-    if group.get("instant_delete_enabled") and message.bot is not None:
-        from utils.scheduler import is_protected_admin_command, schedule_instant_delete
-        if not is_protected_admin_command(message):
-            delete_all = bool(group.get("instant_delete_all"))
-            is_anon_admin = bool(message.sender_chat and message.sender_chat.id == message.chat.id)
-            is_adm = (not delete_all) and (
-                is_anon_admin
-                or (
-                    message.from_user is not None
-                    and await _is_admin(message.bot, message.chat.id, message.from_user.id)
-                )
-            )
-            if not is_adm:
-                schedule_instant_delete(
-                    message.bot,
-                    message.chat.id,
-                    message.message_id,
-                    int(group.get("instant_delete_seconds") or 2),
-                )
-                return
-    if message.text and message.text.startswith("/"):
-        return
-    if group.get("clean_enabled"):
-        await track_message(message.chat.id, message.message_id, int(group.get("clean_interval") or 60))
-
-
 @router.message(Command("ott", "releases", "newmovies", ignore_case=True))
 async def cmd_latest_ott(message: Message) -> None:
     """Public live OTT & new movie releases command."""
@@ -950,6 +920,14 @@ async def cmd_clean_channel(message: Message) -> None:
 async def cmd_joinreq(message: Message, command: CommandObject) -> None:
     """Owner-only: toggle & inspect Auto Join Request Accept + Mandatory DM Mode."""
     if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        uid = message.from_user.id if message.from_user else None
+        logger.warning("cmd_joinreq ignored: sender=%s OWNER_ID=%s chat=%s", uid, OWNER_ID, message.chat.id)
+        if message.chat.type == "private":
+            await message.answer(
+                f"<b>⚠️ Owner-only command.</b>\n"
+                f"Your Telegram ID: <code>{uid}</code>\n"
+                f"Configured OWNER_ID: <code>{OWNER_ID or 'NOT SET'}</code>"
+            )
         return
     raw = (command.args or "").strip().lower()
     parts = raw.split()
@@ -1024,7 +1002,8 @@ async def on_chat_join_request(event: ChatJoinRequest) -> None:
         mandatory_dm = True
 
     dm_chat_id = int(getattr(event, "user_chat_id", 0) or user.id)
-    channel_title = (getattr(event.chat, "title", None) or "Channel").strip()
+    default_label = "Group" if getattr(event.chat, "type", "") in ("group", "supergroup") else "Channel"
+    channel_title = (getattr(event.chat, "title", None) or default_label).strip()
     dm_text = (
         f"<b>Our Request Bot</b>\n"
         f"Your request to join <b>{escape(channel_title)}</b> has been approved!\n\n"
@@ -1098,3 +1077,33 @@ async def on_chat_join_request(event: ChatJoinRequest) -> None:
         await upsert_user(user.id, user.first_name or "User", user.username)
     except Exception as exc:
         logger.debug("Join request upsert_user skip user=%s: %s", user.id, exc)
+
+
+# Track ordinary group messages for Auto Clean & 2s Member Delete fallback (MUST stay at the very bottom of the router)
+@router.message(F.chat.type.in_({"group", "supergroup"}))
+async def track_group_message(message: Message) -> None:
+    group = await ensure_group(message.chat.id, message.chat.title or "Group")
+    if group.get("instant_delete_enabled") and message.bot is not None:
+        from utils.scheduler import is_protected_admin_command, schedule_instant_delete
+        if not is_protected_admin_command(message):
+            delete_all = bool(group.get("instant_delete_all"))
+            is_anon_admin = bool(message.sender_chat and message.sender_chat.id == message.chat.id)
+            is_adm = (not delete_all) and (
+                is_anon_admin
+                or (
+                    message.from_user is not None
+                    and await _is_admin(message.bot, message.chat.id, message.from_user.id)
+                )
+            )
+            if not is_adm:
+                schedule_instant_delete(
+                    message.bot,
+                    message.chat.id,
+                    message.message_id,
+                    int(group.get("instant_delete_seconds") or 2),
+                )
+                return
+    if message.text and message.text.startswith("/"):
+        return
+    if group.get("clean_enabled"):
+        await track_message(message.chat.id, message.message_id, int(group.get("clean_interval") or 60))
