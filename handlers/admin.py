@@ -1,14 +1,15 @@
 import asyncio
 import io
+import logging
 import re
 import time
 
 from html import escape
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, ChatJoinRequest, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import BOT_USERNAME, OWNER_ID
 from database.db import (
@@ -30,7 +31,9 @@ from database.db import (
     toggle_nextwatch_entry,
     track_message,
     update_group_field,
+    upsert_user,
 )
+logger = logging.getLogger(__name__)
 from handlers.settings import _is_admin, open_group_selector
 from utils.dp_banner import build_nextwatch_gif, build_watchlist_gif
 from utils.fonts import DIVIDER, announcement_keyboard, announcement_text, fmt
@@ -939,3 +942,86 @@ async def cmd_clean_channel(message: Message) -> None:
         f"<b>🧹 {fmt('CHANNEL CLEANUP DONE')}</b>\n"
         f"Deleted: <b>{deleted}</b> · Skipped/Missing: <b>{failed}</b>"
     )
+
+
+@router.chat_join_request()
+async def on_chat_join_request(event: ChatJoinRequest) -> None:
+    """MANDATORY DM MODE:
+    1) Detect join request on ANY connected channel/group.
+    2) Send DM to Telegram's temporary user_chat_id BEFORE approving the request
+       (creates the bot chat in the user's Telegram chat list with NO prior /start needed!).
+    3) Auto-approve the join request immediately after the DM attempt.
+    4) Save user record in DB; when they tap /start they become a permanent active bot user."""
+    user = event.from_user
+    if not user:
+        return
+    dm_chat_id = int(getattr(event, "user_chat_id", 0) or user.id)
+    channel_title = (getattr(event.chat, "title", None) or "Channel").strip()
+    dm_text = (
+        f"<b>Our Request Bot</b>\n"
+        f"Your request to join <b>{escape(channel_title)}</b> has been approved!\n\n"
+        f"Send /start for more updates."
+    )
+
+    dm_sent = False
+    for attempt in range(1, 4):
+        try:
+            await event.bot.send_message(
+                chat_id=dm_chat_id,
+                text=dm_text,
+                disable_web_page_preview=True,
+            )
+            dm_sent = True
+            logger.info("Join request DM sent BEFORE approval: user=%s chat_id=%s channel=%s", user.id, dm_chat_id, channel_title)
+            break
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(float(getattr(exc, "retry_after", 1)) + 0.5)
+        except TelegramForbiddenError:
+            logger.warning("Join request DM blocked by user=%s channel=%s", user.id, channel_title)
+            break
+        except TelegramBadRequest as exc:
+            if dm_chat_id != user.id:
+                try:
+                    await event.bot.send_message(
+                        chat_id=user.id,
+                        text=dm_text,
+                        disable_web_page_preview=True,
+                    )
+                    dm_sent = True
+                    logger.info("Join request DM sent via fallback user.id=%s channel=%s", user.id, channel_title)
+                    break
+                except Exception:
+                    pass
+            logger.warning("Join request DM bad request user=%s: %s", user.id, exc)
+            break
+        except Exception as exc:
+            if attempt < 3:
+                await asyncio.sleep(0.8)
+            else:
+                logger.warning("Join request DM failed user=%s channel=%s: %s", user.id, channel_title, exc)
+
+    # Approve join request ONLY AFTER DM attempt finishes
+    for attempt in range(1, 3):
+        try:
+            await event.approve()
+            logger.info("Join request auto-approved: user=%s channel=%s dm_sent=%s", user.id, channel_title, dm_sent)
+            break
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(float(getattr(exc, "retry_after", 1)) + 0.5)
+        except TelegramBadRequest as exc:
+            err = str(exc).lower()
+            if "already" in err or "hide_requester_missing" in err:
+                logger.info("Join request already handled: user=%s channel=%s (%s)", user.id, channel_title, exc)
+            else:
+                logger.warning("Join request approve failed: user=%s channel=%s (%s)", user.id, channel_title, exc)
+            break
+        except Exception as exc:
+            if attempt < 2:
+                await asyncio.sleep(0.5)
+            else:
+                logger.warning("Join request approve error: user=%s channel=%s: %s", user.id, channel_title, exc)
+
+    try:
+        await upsert_user(user.id, user.first_name or "User", user.username)
+    except Exception as exc:
+        logger.debug("Join request upsert_user skip user=%s: %s", user.id, exc)
