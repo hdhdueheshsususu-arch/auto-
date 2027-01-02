@@ -475,12 +475,18 @@ def owner_panel_text(
     stats: dict,
     updates_channel: str = "",
     autopost_enabled: bool = False,
+    joinreq_enabled: bool = True,
+    mandatory_dm_enabled: bool = True,
+    jr_approved: int = 0,
+    jr_dm_sent: int = 0,
 ) -> str:
     total_groups = len(groups)
     active_idel = sum(1 for g in groups if g.get("instant_delete_enabled"))
     mongo_status = "Connected" if stats.get("mongo_connected") else "Disconnected"
     ch_label = escape(updates_channel) if updates_channel else "Not Set (/setchannel)"
     ap_label = "ON" if autopost_enabled else "OFF"
+    jr_label = "ON" if joinreq_enabled else "OFF"
+    dm_label = "ON" if mandatory_dm_enabled else "OFF"
     return (
         f"<b>👑 {fmt(f'{BRAND_NAME.upper()} OWNER PANEL')}</b>\n"
         f"{DIVIDER}\n"
@@ -488,16 +494,37 @@ def owner_panel_text(
         f"<b>◈</b>  {fmt('Connected Groups')}: <code>{total_groups}</code>\n"
         f"<b>◈</b>  {fmt('2s Member Delete ON')}: <code>{active_idel} / {total_groups}</code>\n"
         f"<b>◈</b>  {fmt('Updates Channel')}: <code>{ch_label}</code> · <b>{ap_label}</b>\n"
+        f"<b>◈</b>  {fmt('Auto Join Request')}: <b>{jr_label}</b> · {fmt('Mandatory DM')}: <b>{dm_label}</b>\n"
+        f"<b>◈</b>  {fmt('Join Stats')}: <code>{jr_approved}</code> approved · <code>{jr_dm_sent}</code> DM sent\n"
         f"<b>◈</b>  {fmt('MongoDB')}: <b>{fmt(mongo_status)}</b>\n\n"
-        f"<blockquote>{fmt('Toggle 2-second auto delete, manage automatic OTT / movie release posts, or tap any group below.')}\n"
+        f"<blockquote>{fmt('Toggle 2-second auto delete, Auto Join Request + Mandatory DM, or OTT auto-posts below.')}\n"
         f"<i>{fmt('Admins, Bot Owner & protected broadcasts are never deleted.')}</i></blockquote>"
     )
 
 
-def owner_panel_keyboard(groups: list[dict], autopost_enabled: bool = False) -> InlineKeyboardMarkup:
+def owner_panel_keyboard(
+    groups: list[dict],
+    autopost_enabled: bool = False,
+    joinreq_enabled: bool = True,
+    mandatory_dm_enabled: bool = True,
+) -> InlineKeyboardMarkup:
     ap_icon = "🟢" if autopost_enabled else "🔴"
     ap_lbl = "ON" if autopost_enabled else "OFF"
+    jr_icon = "🟢" if joinreq_enabled else "🔴"
+    jr_lbl = "ON" if joinreq_enabled else "OFF"
+    dm_icon = "🟢" if mandatory_dm_enabled else "🔴"
+    dm_lbl = "ON" if mandatory_dm_enabled else "OFF"
     rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"{jr_icon}  {fmt('Auto Join Accept')}: {jr_lbl}",
+                callback_data="own:joinreq_toggle",
+            ),
+            InlineKeyboardButton(
+                text=f"{dm_icon}  {fmt('Mandatory DM')}: {dm_lbl}",
+                callback_data="own:joinreq_dm_toggle",
+            ),
+        ],
         [
             InlineKeyboardButton(
                 text=f"⚡  {fmt('All 2s Del')}: ON",
