@@ -1081,6 +1081,216 @@ async def on_chat_join_request(event: ChatJoinRequest) -> None:
         logger.debug("Join request upsert_user skip user=%s: %s", user.id, exc)
 
 
+async def _resolve_channel_ref(message: Message, raw_arg: str) -> tuple[str, str, str | None]:
+    """Resolve a Source/Target channel from command arg (@username / -100id) OR replied forwarded channel post."""
+    ref: str | int | None = None
+    arg = (raw_arg or "").strip()
+    if arg:
+        if arg.lstrip("-").isdigit():
+            ref = int(arg)
+        elif arg.startswith("@"):
+            ref = arg
+        else:
+            ref = f"@{arg}"
+    elif message.reply_to_message:
+        r = message.reply_to_message
+        fwd_chat = getattr(r, "forward_from_chat", None)
+        if not fwd_chat:
+            origin = getattr(r, "forward_origin", None)
+            fwd_chat = getattr(origin, "chat", None) if origin else None
+        if fwd_chat and getattr(fwd_chat, "id", None):
+            ref = int(fwd_chat.id)
+    if ref is None:
+        return "", "", "Provide a channel ID/username (e.g. <code>-1001234567890</code> or <code>@mychannel</code>) or reply to a forwarded message from that channel."
+    try:
+        chat = await message.bot.get_chat(ref)
+        title = (getattr(chat, "title", None) or getattr(chat, "username", None) or str(chat.id)).strip()
+        return str(chat.id), title, None
+    except Exception as exc:
+        return "", "", f"Could not access channel (make sure bot is Admin in that channel): <code>{escape(str(exc))}</code>"
+
+
+async def render_autoforward_status() -> tuple[str, InlineKeyboardMarkup]:
+    af_on = (await get_bot_setting("autoforward_enabled", "0")).strip() == "1"
+    hs_on = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    src_id = (await get_bot_setting("autoforward_source_id", "")).strip()
+    src_title = (await get_bot_setting("autoforward_source_title", "")).strip()
+    tgt_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+    tgt_title = (await get_bot_setting("autoforward_target_title", "")).strip()
+    ok_cnt = int((await get_bot_setting("autoforward_count", "0")) or "0")
+    fail_cnt = int((await get_bot_setting("autoforward_failed_count", "0")) or "0")
+    src_disp = f"{escape(src_title)} (<code>{escape(src_id)}</code>)" if src_id else "<i>Not Connected — use</i> <code>/setsource &lt;id/@username&gt;</code>"
+    tgt_disp = f"{escape(tgt_title)} (<code>{escape(tgt_id)}</code>)" if tgt_id else "<i>Not Connected — use</i> <code>/settarget &lt;id/@username&gt;</code>"
+    mode_lbl = "Copy Mode (No Forward Tag / Hide Sender ON)" if hs_on else "Forward Mode (Sender Tag Visible)"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text=f"{'🟢' if af_on else '🔴'}  Auto Forward: {'ON' if af_on else 'OFF'}",
+                callback_data="own:af_toggle",
+            ),
+            InlineKeyboardButton(
+                text=f"{'🟢' if hs_on else '🔴'}  Hide Sender: {'ON' if hs_on else 'OFF'}",
+                callback_data="own:af_hidesender_toggle",
+            ),
+        ],
+        [InlineKeyboardButton(text=f"👑  {fmt('Open Owner Panel')}", callback_data="own:panel")],
+    ])
+    text = (
+        f"<b>🔀 {fmt('AUTO FORWARD CONNECTOR')}</b>\n{DIVIDER}\n"
+        f"<b>1️⃣  Source Channel (Files From):</b>\n"
+        f"    {src_disp}\n"
+        f"        <b>⬇️</b>\n"
+        f"<b>2️⃣  Target Channel (Send To):</b>\n"
+        f"    {tgt_disp}\n\n"
+        f"<b>◈</b>  Auto Forward: <b>{'ON' if af_on else 'OFF'}</b>\n"
+        f"<b>◈</b>  Hide Sender Name: <b>{'ON' if hs_on else 'OFF'}</b>\n"
+        f"<b>◈</b>  Mode: <i>{mode_lbl}</i>\n"
+        f"<b>◈</b>  Forwarded: <code>{ok_cnt}</code> · Failed: <code>{fail_cnt}</code>\n\n"
+        f"<i>Setup:</i>\n"
+        f"• <code>/setsource -100...</code> (or reply to forwarded post)\n"
+        f"• <code>/settarget -100...</code> (or reply to forwarded post)\n"
+        f"• <code>/forward on|off</code> · <code>/forward hidesender on|off</code> · <code>/forward clear</code>"
+    )
+    return text, kb
+
+
+async def _set_af_channel(message: Message, role: str, raw_arg: str) -> None:
+    cid, title, err = await _resolve_channel_ref(message, raw_arg)
+    if err:
+        await message.answer(f"<b>⚠️ {err}</b>")
+        return
+    other_key = "autoforward_target_id" if role == "source" else "autoforward_source_id"
+    other_id = (await get_bot_setting(other_key, "")).strip()
+    if other_id and other_id == cid:
+        await message.answer("<b>⚠️ Source and Target cannot be the same channel!</b>")
+        return
+    await set_bot_setting(f"autoforward_{role}_id", cid)
+    await set_bot_setting(f"autoforward_{role}_title", title)
+    text, kb = await render_autoforward_status()
+    step_lbl = "1st — Source Channel" if role == "source" else "2nd — Target Channel"
+    await message.answer(
+        f"<b>✅ Connected ({step_lbl}):</b> <code>{escape(title)}</code>\n\n{text}",
+        reply_markup=kb,
+    )
+
+
+@router.message(Command("setsource", ignore_case=True))
+async def cmd_set_source(message: Message, command: CommandObject) -> None:
+    """Owner-only: connect 1st channel (Source channel where files come from)."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    await _set_af_channel(message, "source", command.args or "")
+
+
+@router.message(Command("settarget", ignore_case=True))
+async def cmd_set_target(message: Message, command: CommandObject) -> None:
+    """Owner-only: connect 2nd channel (Target channel where files are sent)."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    await _set_af_channel(message, "target", command.args or "")
+
+
+@router.message(Command("forward", "autoforward", ignore_case=True))
+async def cmd_forward(message: Message, command: CommandObject) -> None:
+    """Owner-only: Channel -> Channel Auto Forward connector & Hide Sender Name toggles."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        uid = message.from_user.id if message.from_user else None
+        logger.warning("cmd_forward non-owner: sender=%s chat=%s", uid, message.chat.id)
+        await message.answer(
+            f"<b>🔀 {fmt('AUTO FORWARD')}</b>\n{DIVIDER}\n"
+            f"This feature automatically copies files from one connected channel to another with the sender name hidden.\n\n"
+            f"<i>Note: Only the bot owner can configure Auto Forward channels and settings.</i>"
+        )
+        return
+    raw = (command.args or "").strip()
+    parts = raw.split(maxsplit=1)
+    if parts:
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub in ("source", "src", "from", "1"):
+            await _set_af_channel(message, "source", rest)
+            return
+        if sub in ("target", "dest", "to", "2"):
+            await _set_af_channel(message, "target", rest)
+            return
+        if sub in ("on", "enable", "1"):
+            src_id = (await get_bot_setting("autoforward_source_id", "")).strip()
+            tgt_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+            if not src_id or not tgt_id:
+                await message.answer("<b>⚠️ Connect BOTH Source (1st) and Target (2nd) channels first!</b>\nUse <code>/setsource</code> and <code>/settarget</code>.")
+                return
+            await set_bot_setting("autoforward_enabled", "1")
+        elif sub in ("off", "disable", "0"):
+            await set_bot_setting("autoforward_enabled", "0")
+        elif sub in ("hidesender", "hide", "copy"):
+            val = rest.lower()
+            if val in ("on", "enable", "1"):
+                await set_bot_setting("autoforward_hide_sender", "1")
+            elif val in ("off", "disable", "0"):
+                await set_bot_setting("autoforward_hide_sender", "0")
+        elif sub in ("clear", "reset", "disconnect"):
+            await set_bot_setting("autoforward_enabled", "0")
+            await set_bot_setting("autoforward_source_id", "")
+            await set_bot_setting("autoforward_source_title", "")
+            await set_bot_setting("autoforward_target_id", "")
+            await set_bot_setting("autoforward_target_title", "")
+    text, kb = await render_autoforward_status()
+    await message.answer(text, reply_markup=kb)
+
+
+@router.channel_post()
+async def on_channel_post_autoforward(message: Message) -> None:
+    """Automatically copy/forward every new post/file from Source Channel (1st) -> Target Channel (2nd).
+    With Hide Sender Name ON (default), uses copy_message so the 'Forwarded from' header is completely hidden."""
+    if not message.chat or not message.bot:
+        return
+    try:
+        af_on = (await get_bot_setting("autoforward_enabled", "0")).strip() == "1"
+    except Exception:
+        return
+    if not af_on:
+        return
+    src_id = (await get_bot_setting("autoforward_source_id", "")).strip()
+    tgt_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+    if not src_id or not tgt_id or src_id == tgt_id:
+        return
+    if str(message.chat.id) != src_id:
+        return
+    hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    ok = False
+    for attempt in range(1, 4):
+        try:
+            if hide_sender:
+                await message.bot.copy_message(
+                    chat_id=int(tgt_id),
+                    from_chat_id=message.chat.id,
+                    message_id=message.message_id,
+                )
+            else:
+                await message.bot.forward_message(
+                    chat_id=int(tgt_id),
+                    from_chat_id=message.chat.id,
+                    message_id=message.message_id,
+                )
+            ok = True
+            logger.info(
+                "Auto-forward OK: src=%s -> tgt=%s msg=%s hide_sender=%s",
+                src_id, tgt_id, message.message_id, hide_sender,
+            )
+            break
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(float(getattr(exc, "retry_after", 1)) + 0.5)
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            logger.warning("Auto-forward blocked/bad request src=%s tgt=%s msg=%s: %s", src_id, tgt_id, message.message_id, exc)
+            break
+        except Exception as exc:
+            if attempt < 3:
+                await asyncio.sleep(0.8)
+            else:
+                logger.warning("Auto-forward error src=%s tgt=%s msg=%s: %s", src_id, tgt_id, message.message_id, exc)
+    await _inc_bot_counter("autoforward_count" if ok else "autoforward_failed_count")
+
+
 # Track ordinary group messages for Auto Clean & 2s Member Delete fallback (MUST stay at the very bottom of the router)
 @router.message(F.chat.type.in_({"group", "supergroup"}))
 async def track_group_message(message: Message) -> None:
