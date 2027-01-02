@@ -123,17 +123,36 @@ async def open_group_selector(target, user_id: int, purpose: str = "panel") -> N
 
 
 async def _render_owner_panel(target) -> None:
+    from database.db import get_bot_setting
     from utils.releases import get_active_updates_channel, is_autopost_enabled
     groups = await get_all_groups()
     stats = await get_stats()
     ch = await get_active_updates_channel()
     ap = await is_autopost_enabled()
+    jr_on = (await get_bot_setting("joinreq_auto_approve", "1")).strip() != "0"
+    dm_on = (await get_bot_setting("joinreq_mandatory_dm", "1")).strip() != "0"
+    jr_app = int((await get_bot_setting("joinreq_approved_count", "0")) or "0")
+    jr_dm = int((await get_bot_setting("joinreq_dm_sent_count", "0")) or "0")
     try:
-        text = owner_panel_text(groups, stats, updates_channel=ch, autopost_enabled=ap)
+        text = owner_panel_text(
+            groups,
+            stats,
+            updates_channel=ch,
+            autopost_enabled=ap,
+            joinreq_enabled=jr_on,
+            mandatory_dm_enabled=dm_on,
+            jr_approved=jr_app,
+            jr_dm_sent=jr_dm,
+        )
     except TypeError:
         text = owner_panel_text(groups, stats)
     try:
-        kb = owner_panel_keyboard(groups, autopost_enabled=ap)
+        kb = owner_panel_keyboard(
+            groups,
+            autopost_enabled=ap,
+            joinreq_enabled=jr_on,
+            mandatory_dm_enabled=dm_on,
+        )
     except TypeError:
         kb = owner_panel_keyboard(groups)
     if isinstance(target, CallbackQuery):
@@ -319,6 +338,24 @@ async def cb_owner_panel(call: CallbackQuery, state: FSMContext) -> None:
             kb,
         )
         await call.answer()
+        return
+
+    if action == "joinreq_toggle":
+        from database.db import get_bot_setting, set_bot_setting
+        cur = (await get_bot_setting("joinreq_auto_approve", "1")).strip() != "0"
+        new_val = not cur
+        await set_bot_setting("joinreq_auto_approve", "1" if new_val else "0")
+        await _render_owner_panel(call)
+        await call.answer(f"Auto Join Request Accept {'ENABLED' if new_val else 'DISABLED'}!", show_alert=True)
+        return
+
+    if action == "joinreq_dm_toggle":
+        from database.db import get_bot_setting, set_bot_setting
+        cur = (await get_bot_setting("joinreq_mandatory_dm", "1")).strip() != "0"
+        new_val = not cur
+        await set_bot_setting("joinreq_mandatory_dm", "1" if new_val else "0")
+        await _render_owner_panel(call)
+        await call.answer(f"Mandatory DM Mode {'ENABLED' if new_val else 'DISABLED'}!", show_alert=True)
         return
 
     if action == "autopost_toggle":
