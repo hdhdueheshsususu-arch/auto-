@@ -16,6 +16,7 @@ from database.db import (
     cache_movie,
     ensure_group,
     get_all_user_ids,
+    get_bot_setting,
     get_cached_movie,
     get_protected_message_ids,
     get_stats,
@@ -28,6 +29,7 @@ from database.db import (
     list_mongo_collections,
     protect_message,
     save_watchlist_entry,
+    set_bot_setting,
     toggle_nextwatch_entry,
     track_message,
     update_group_field,
@@ -944,17 +946,83 @@ async def cmd_clean_channel(message: Message) -> None:
     )
 
 
+@router.message(Command("joinreq", "joinrequest", ignore_case=True))
+async def cmd_joinreq(message: Message, command: CommandObject) -> None:
+    """Owner-only: toggle & inspect Auto Join Request Accept + Mandatory DM Mode."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    raw = (command.args or "").strip().lower()
+    parts = raw.split()
+    if parts:
+        if parts[0] in ("on", "enable", "1"):
+            await set_bot_setting("joinreq_auto_approve", "1")
+        elif parts[0] in ("off", "disable", "0"):
+            await set_bot_setting("joinreq_auto_approve", "0")
+        elif parts[0] == "dm" and len(parts) >= 2:
+            if parts[1] in ("on", "enable", "1"):
+                await set_bot_setting("joinreq_mandatory_dm", "1")
+            elif parts[1] in ("off", "disable", "0"):
+                await set_bot_setting("joinreq_mandatory_dm", "0")
+    jr_on = (await get_bot_setting("joinreq_auto_approve", "1")).strip() != "0"
+    dm_on = (await get_bot_setting("joinreq_mandatory_dm", "1")).strip() != "0"
+    jr_app = int((await get_bot_setting("joinreq_approved_count", "0")) or "0")
+    jr_dm_ok = int((await get_bot_setting("joinreq_dm_sent_count", "0")) or "0")
+    jr_dm_fail = int((await get_bot_setting("joinreq_dm_failed_count", "0")) or "0")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text=f"{'🟢' if jr_on else '🔴'}  Auto Join Accept: {'ON' if jr_on else 'OFF'}",
+                callback_data="own:joinreq_toggle",
+            ),
+            InlineKeyboardButton(
+                text=f"{'🟢' if dm_on else '🔴'}  Mandatory DM: {'ON' if dm_on else 'OFF'}",
+                callback_data="own:joinreq_dm_toggle",
+            ),
+        ],
+        [InlineKeyboardButton(text=f"👑  {fmt('Open Owner Panel')}", callback_data="own:panel")],
+    ])
+    await message.answer(
+        f"<b>🚪 {fmt('AUTO JOIN REQUEST SETTINGS')}</b>\n{DIVIDER}\n"
+        f"<b>◈</b>  Auto Accept: <b>{'ON' if jr_on else 'OFF'}</b>\n"
+        f"<b>◈</b>  Mandatory DM Mode: <b>{'ON' if dm_on else 'OFF'}</b>\n"
+        f"<b>◈</b>  Approved: <code>{jr_app}</code> · DM Sent: <code>{jr_dm_ok}</code> · DM Failed/Blocked: <code>{jr_dm_fail}</code>\n\n"
+        f"<i>Commands:</i> <code>/joinreq on|off</code> · <code>/joinreq dm on|off</code>",
+        reply_markup=kb,
+    )
+
+
+async def _inc_bot_counter(key: str) -> int:
+    try:
+        cur = int((await get_bot_setting(key, "0")) or "0") + 1
+        await set_bot_setting(key, str(cur))
+        return cur
+    except Exception:
+        return 0
+
+
 @router.chat_join_request()
 async def on_chat_join_request(event: ChatJoinRequest) -> None:
     """MANDATORY DM MODE:
-    1) Detect join request on ANY connected channel/group.
+    1) Detect join request on ANY connected channel/group (when Auto Join Accept toggle is ON).
     2) Send DM to Telegram's temporary user_chat_id BEFORE approving the request
        (creates the bot chat in the user's Telegram chat list with NO prior /start needed!).
     3) Auto-approve the join request immediately after the DM attempt.
-    4) Save user record in DB; when they tap /start they become a permanent active bot user."""
+    4) Permanently save user record in SQLite + MongoDB so they show in /stats & /broadcast."""
     user = event.from_user
     if not user:
         return
+    try:
+        auto_on = (await get_bot_setting("joinreq_auto_approve", "1")).strip() != "0"
+    except Exception:
+        auto_on = True
+    if not auto_on:
+        logger.info("Join request skipped (Auto Join Accept is OFF): user=%s", user.id)
+        return
+    try:
+        mandatory_dm = (await get_bot_setting("joinreq_mandatory_dm", "1")).strip() != "0"
+    except Exception:
+        mandatory_dm = True
+
     dm_chat_id = int(getattr(event, "user_chat_id", 0) or user.id)
     channel_title = (getattr(event.chat, "title", None) or "Channel").strip()
     dm_text = (
@@ -964,46 +1032,49 @@ async def on_chat_join_request(event: ChatJoinRequest) -> None:
     )
 
     dm_sent = False
-    for attempt in range(1, 4):
-        try:
-            await event.bot.send_message(
-                chat_id=dm_chat_id,
-                text=dm_text,
-                disable_web_page_preview=True,
-            )
-            dm_sent = True
-            logger.info("Join request DM sent BEFORE approval: user=%s chat_id=%s channel=%s", user.id, dm_chat_id, channel_title)
-            break
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(float(getattr(exc, "retry_after", 1)) + 0.5)
-        except TelegramForbiddenError:
-            logger.warning("Join request DM blocked by user=%s channel=%s", user.id, channel_title)
-            break
-        except TelegramBadRequest as exc:
-            if dm_chat_id != user.id:
-                try:
-                    await event.bot.send_message(
-                        chat_id=user.id,
-                        text=dm_text,
-                        disable_web_page_preview=True,
-                    )
-                    dm_sent = True
-                    logger.info("Join request DM sent via fallback user.id=%s channel=%s", user.id, channel_title)
-                    break
-                except Exception:
-                    pass
-            logger.warning("Join request DM bad request user=%s: %s", user.id, exc)
-            break
-        except Exception as exc:
-            if attempt < 3:
-                await asyncio.sleep(0.8)
-            else:
-                logger.warning("Join request DM failed user=%s channel=%s: %s", user.id, channel_title, exc)
+    if mandatory_dm:
+        for attempt in range(1, 4):
+            try:
+                await event.bot.send_message(
+                    chat_id=dm_chat_id,
+                    text=dm_text,
+                    disable_web_page_preview=True,
+                )
+                dm_sent = True
+                logger.info("Join request DM sent BEFORE approval: user=%s chat_id=%s channel=%s", user.id, dm_chat_id, channel_title)
+                break
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(float(getattr(exc, "retry_after", 1)) + 0.5)
+            except TelegramForbiddenError:
+                logger.warning("Join request DM blocked by user=%s channel=%s", user.id, channel_title)
+                break
+            except TelegramBadRequest as exc:
+                if dm_chat_id != user.id:
+                    try:
+                        await event.bot.send_message(
+                            chat_id=user.id,
+                            text=dm_text,
+                            disable_web_page_preview=True,
+                        )
+                        dm_sent = True
+                        logger.info("Join request DM sent via fallback user.id=%s channel=%s", user.id, channel_title)
+                        break
+                    except Exception:
+                        pass
+                logger.warning("Join request DM bad request user=%s: %s", user.id, exc)
+                break
+            except Exception as exc:
+                if attempt < 3:
+                    await asyncio.sleep(0.8)
+                else:
+                    logger.warning("Join request DM failed user=%s channel=%s: %s", user.id, channel_title, exc)
+        await _inc_bot_counter("joinreq_dm_sent_count" if dm_sent else "joinreq_dm_failed_count")
 
-    # Approve join request ONLY AFTER DM attempt finishes
+    approved_ok = False
     for attempt in range(1, 3):
         try:
             await event.approve()
+            approved_ok = True
             logger.info("Join request auto-approved: user=%s channel=%s dm_sent=%s", user.id, channel_title, dm_sent)
             break
         except TelegramRetryAfter as exc:
@@ -1020,6 +1091,8 @@ async def on_chat_join_request(event: ChatJoinRequest) -> None:
                 await asyncio.sleep(0.5)
             else:
                 logger.warning("Join request approve error: user=%s channel=%s: %s", user.id, channel_title, exc)
+    if approved_ok:
+        await _inc_bot_counter("joinreq_approved_count")
 
     try:
         await upsert_user(user.id, user.first_name or "User", user.username)
