@@ -142,6 +142,8 @@ async def main() -> None:
         allowed = list(dp.resolve_used_update_types())
         if "chat_join_request" not in allowed:
             allowed.append("chat_join_request")
+        if "channel_post" not in allowed:
+            allowed.append("channel_post")
         logging.info("Starting polling with allowed_updates=%s", allowed)
         await dp.start_polling(bot, allowed_updates=allowed)
     finally:
