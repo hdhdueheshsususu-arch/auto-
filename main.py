@@ -139,7 +139,11 @@ async def main() -> None:
         except Exception as exc:
             logging.warning("Could not set bot menu commands: %s", exc)
         await bot.delete_webhook(drop_pending_updates=True)
-        await dp.start_polling(bot)
+        allowed = list(dp.resolve_used_update_types())
+        if "chat_join_request" not in allowed:
+            allowed.append("chat_join_request")
+        logging.info("Starting polling with allowed_updates=%s", allowed)
+        await dp.start_polling(bot, allowed_updates=allowed)
     finally:
         scheduler_task.cancel()
         try:
