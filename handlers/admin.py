@@ -1176,7 +1176,8 @@ async def render_autoforward_status() -> tuple[str, InlineKeyboardMarkup]:
         f"<b>◈</b>  Forwarded: <code>{ok_cnt}</code> · Failed: <code>{fail_cnt}</code>\n\n"
         f"<i>Setup / Edit:</i>\n"
         f"• <code>/setsource -100...</code> · <code>/settarget -100...</code>\n"
-        f"• <code>/forward swap</code> · <code>/forward clear source</code> · <code>/forward clear target</code> · <code>/forward clear</code>\n"
+        f"• <code>/forwardold 1 500</code> (or paste 2 post links · old files!)\n"
+        f"• <code>/forwardstop</code> · <code>/forward swap</code> · <code>/forward clear</code>\n"
         f"• <code>/forward on|off</code> · <code>/forward hidesender on|off</code>"
     )
     return text, kb
@@ -1308,8 +1309,434 @@ async def cmd_forward(message: Message, command: CommandObject) -> None:
                 await set_bot_setting("autoforward_target_id", "")
                 await set_bot_setting("autoforward_target_title", "")
                 await set_bot_setting("autoforward_target_uname", "")
+        elif sub in ("stop", "cancel"):
+            await _stop_forwardold(message)
+            return
+        elif sub in ("old", "all", "copyold", "batch"):
+            await _start_forwardold_from_args(message, rest)
+            return
     text, kb = await render_autoforward_status()
     await message.answer(text, reply_markup=kb)
+
+
+_AF_BATCH_STOP = False
+_AF_BATCH_RUNNING = False
+_AF_BATCH_TASK: asyncio.Task | None = None
+
+
+def _parse_msg_id_or_link(raw: str) -> int | None:
+    s = (raw or "").strip().rstrip("/")
+    if not s:
+        return None
+    if s.isdigit():
+        val = int(s)
+        return val if val > 0 else None
+    m = re.search(r"t\.me/(?:c/\d+|[A-Za-z0-9_]+)/(\d+)$", s)
+    if m:
+        val = int(m.group(1))
+        return val if val > 0 else None
+    return None
+
+
+def _extract_forwarded_channel_post(message: Message) -> tuple[int | None, str, int | None]:
+    """Extract (channel_id, channel_title, original_message_id) from a post forwarded to the bot DM."""
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        ch = getattr(origin, "chat", None)
+        mid = getattr(origin, "message_id", None)
+        if ch and getattr(ch, "id", None) and mid:
+            title = (getattr(ch, "title", None) or getattr(ch, "username", None) or str(ch.id)).strip()
+            return int(ch.id), title, int(mid)
+    fwd_ch = getattr(message, "forward_from_chat", None)
+    fwd_mid = getattr(message, "forward_from_message_id", None)
+    if fwd_ch and getattr(fwd_ch, "id", None) and fwd_mid:
+        title = (getattr(fwd_ch, "title", None) or getattr(fwd_ch, "username", None) or str(fwd_ch.id)).strip()
+        return int(fwd_ch.id), title, int(fwd_mid)
+    return None, "", None
+
+
+async def _stop_forwardold(target) -> None:
+    global _AF_BATCH_STOP
+    if not _AF_BATCH_RUNNING:
+        if isinstance(target, CallbackQuery):
+            await target.answer("No batch forward is running.", show_alert=True)
+        else:
+            await target.answer("<i>No old-files batch forward is running right now.</i>")
+        return
+    _AF_BATCH_STOP = True
+    if isinstance(target, CallbackQuery):
+        await target.answer("Stopping batch forward safely...")
+    else:
+        await target.answer("<b>⏹ Stopping old-files batch forward...</b>")
+
+
+async def _copy_or_forward_one(
+    bot,
+    src_id: int,
+    tgt_id: int,
+    msg_id: int,
+    hide_sender: bool,
+) -> str:
+    """Returns 'ok', 'skip' (missing/deleted/service message), or 'fail'.
+    Retries FloodWait independently so zero files are dropped under rate limits."""
+    flood_retries = 0
+    err_retries = 0
+    while True:
+        try:
+            if hide_sender:
+                await bot.copy_message(chat_id=tgt_id, from_chat_id=src_id, message_id=msg_id)
+            else:
+                await bot.forward_message(chat_id=tgt_id, from_chat_id=src_id, message_id=msg_id)
+            return "ok"
+        except TelegramRetryAfter as exc:
+            flood_retries += 1
+            if flood_retries > 12:
+                logger.warning("Old-forward too many FloodWaits src=%s tgt=%s msg=%s", src_id, tgt_id, msg_id)
+                return "fail"
+            await asyncio.sleep(float(getattr(exc, "retry_after", 1)) + 0.6)
+        except TelegramBadRequest as exc:
+            err = str(exc).lower()
+            if any(k in err for k in ("not found", "message to copy", "message to forward", "can't be copied", "can't be forwarded", "empty", "deleted", "service")):
+                return "skip"
+            logger.warning("Old-forward bad request src=%s tgt=%s msg=%s: %s", src_id, tgt_id, msg_id, exc)
+            return "fail"
+        except TelegramForbiddenError as exc:
+            logger.warning("Old-forward forbidden src=%s tgt=%s msg=%s: %s", src_id, tgt_id, msg_id, exc)
+            return "fail"
+        except Exception as exc:
+            err_retries += 1
+            if err_retries < 5:
+                await asyncio.sleep(0.8 * err_retries)
+            else:
+                logger.warning("Old-forward error src=%s tgt=%s msg=%s: %s", src_id, tgt_id, msg_id, exc)
+                return "fail"
+
+
+def _af_stop_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏹  Stop Forwarding", callback_data="afold:stop")]
+    ])
+
+
+async def _run_ordered_batch_forward(
+    bot,
+    status_msg: Message,
+    src_raw: str,
+    tgt_raw: str,
+    start_id: int,
+    end_id: int | None,
+    probe_after_end: bool = False,
+) -> None:
+    """Strictly copy messages in exact ascending order (start_id -> end_id) with NO gaps skipped early.
+    When probe_after_end=True, keeps probing past end_id until 40 consecutive empty IDs so newer files are also caught."""
+    global _AF_BATCH_STOP, _AF_BATCH_RUNNING
+    hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    src_title = (await get_bot_setting("autoforward_source_title", src_raw)).strip()
+    tgt_title = (await get_bot_setting("autoforward_target_title", tgt_raw)).strip()
+    mode_lbl = "Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON"
+    range_lbl = (
+        f"{start_id} → {end_id}+ (ordered)"
+        if (end_id is not None and probe_after_end)
+        else (f"{start_id} → {end_id} (ordered)" if end_id is not None else f"{start_id} → Latest (ordered)")
+    )
+    _AF_BATCH_STOP = False
+    _AF_BATCH_RUNNING = True
+    copied = 0
+    skipped = 0
+    failed = 0
+    consecutive_empty = 0
+    last_id = start_id
+    last_copied_id = 0
+    stopped = False
+    try:
+        src_int = int(src_raw)
+        tgt_int = int(tgt_raw)
+        msg_id = start_id
+        while True:
+            if _AF_BATCH_STOP:
+                stopped = True
+                break
+            if end_id is not None and not probe_after_end and msg_id > end_id:
+                break
+            last_id = msg_id
+            res = await _copy_or_forward_one(bot, src_int, tgt_int, msg_id, hide_sender)
+            if res == "ok":
+                copied += 1
+                last_copied_id = msg_id
+                consecutive_empty = 0
+                await _inc_bot_counter("autoforward_count")
+                await set_bot_setting("autoforward_last_id", str(msg_id))
+                if copied % 10 == 0 or copied == 1:
+                    try:
+                        await status_msg.edit_text(
+                            f"<b>📦 {fmt('OLD FILES FORWARDING IN ORDER...')}</b>\n"
+                            f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
+                            f"At ID: <code>{msg_id}</code> ({range_lbl})\n"
+                            f"✅ Copied: <code>{copied}</code> · ⏭ Skipped: <code>{skipped}</code> · ❌ Failed: <code>{failed}</code>",
+                            reply_markup=_af_stop_keyboard(),
+                        )
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.7)
+            elif res == "skip":
+                skipped += 1
+                consecutive_empty += 1
+                past_end = (end_id is None) or (probe_after_end and msg_id > end_id)
+                if past_end:
+                    if (end_id is not None and consecutive_empty >= 40):
+                        break
+                    if end_id is None and copied > 0 and consecutive_empty >= 40:
+                        break
+                    if end_id is None and copied == 0 and consecutive_empty >= 250:
+                        break
+                await asyncio.sleep(0.06)
+            else:
+                failed += 1
+                await _inc_bot_counter("autoforward_failed_count")
+                await asyncio.sleep(0.35)
+            msg_id += 1
+    finally:
+        _AF_BATCH_RUNNING = False
+        _AF_BATCH_STOP = False
+    hdr = "OLD FILES FORWARD STOPPED" if stopped else "ALL OLD FILES FORWARDED"
+    resume_note = (
+        f"\n<i>Resume anytime:</i> <code>/forwardold {last_copied_id + 1}</code>"
+        if (stopped and last_copied_id > 0)
+        else ""
+    )
+    try:
+        await status_msg.edit_text(
+            f"<b>{'⏹' if stopped else '✅'} {fmt(hdr)}</b>\n{DIVIDER}\n"
+            f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
+            f"Range: <code>{range_lbl}</code> · Last ID: <code>{last_id}</code>\n"
+            f"Mode: <i>{mode_lbl}</i>\n"
+            f"✅ Copied: <code>{copied}</code>\n"
+            f"⏭ Skipped (deleted/service): <code>{skipped}</code>\n"
+            f"❌ Failed: <code>{failed}</code>{resume_note}"
+        )
+    except Exception:
+        pass
+
+
+def _launch_batch_task(coro) -> None:
+    global _AF_BATCH_TASK
+    _AF_BATCH_TASK = asyncio.create_task(coro)
+
+
+async def _start_forwardold_from_args(message: Message, raw_args: str) -> None:
+    arg = (raw_args or "").strip()
+    if arg.lower() in ("stop", "cancel"):
+        await _stop_forwardold(message)
+        return
+    if _AF_BATCH_RUNNING:
+        await message.answer(
+            "<b>⚠️ Old-files batch forward is already running!</b>",
+            reply_markup=_af_stop_keyboard(),
+        )
+        return
+    src_raw = (await get_bot_setting("autoforward_source_id", "")).strip()
+    tgt_raw = (await get_bot_setting("autoforward_target_id", "")).strip()
+    if not src_raw or not tgt_raw or src_raw == tgt_raw:
+        await message.answer(
+            "<b>⚠️ Connect BOTH channels first!</b>\n"
+            "• <code>/setsource -100...</code> (1st — old files channel)\n"
+            "• <code>/settarget -100...</code> (2nd — target channel)"
+        )
+        return
+    parts = arg.split()
+    if not parts:
+        last_saved = (await get_bot_setting("autoforward_last_id", "")).strip()
+        last_hint = f"\n• Last copied ID: <code>{last_saved}</code> (resume: <code>/forwardold {int(last_saved) + 1}</code>)" if last_saved.isdigit() else ""
+        await message.answer(
+            f"<b>📦 {fmt('FORWARD ALL OLD FILES')}</b>\n{DIVIDER}\n"
+            f"<b>Easiest way:</b> Simply <b>forward ANY file (best: the latest file)</b> from your 1st (Source) channel to this bot DM → tap <b>✅ Accept — Forward ALL</b>!\n\n"
+            f"Or use commands:\n"
+            f"• <code>/forwardold 1 500</code> — exact range 1 to 500\n"
+            f"• <code>/forwardold &lt;link1&gt; &lt;link2&gt;</code> — paste 2 post links\n"
+            f"• <code>/forwardall</code> — auto-scans from file #1 to latest\n"
+            f"• <code>/forwardstop</code> — stop anytime{last_hint}\n\n"
+            f"<i>Strictly ordered (oldest → newest) · Hide Sender Name ON (Copy Mode).</i>"
+        )
+        return
+    start_id = _parse_msg_id_or_link(parts[0])
+    if start_id is None:
+        await message.answer("<b>⚠️ Invalid start ID or link.</b> Example: <code>/forwardold 1 500</code>")
+        return
+    end_id: int | None = None
+    if len(parts) >= 2:
+        end_id = _parse_msg_id_or_link(parts[1])
+        if end_id is None:
+            await message.answer("<b>⚠️ Invalid end ID or link.</b> Example: <code>/forwardold 1 500</code>")
+            return
+        if end_id < start_id:
+            start_id, end_id = end_id, start_id
+    src_title = (await get_bot_setting("autoforward_source_title", src_raw)).strip()
+    tgt_title = (await get_bot_setting("autoforward_target_title", tgt_raw)).strip()
+    hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    mode_lbl = "Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON"
+    range_lbl = f"{start_id} → {end_id}" if end_id is not None else f"{start_id} → Latest"
+    status = await message.answer(
+        f"<b>📦 {fmt('OLD FILES FORWARD STARTED')}</b>\n"
+        f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
+        f"Range: <code>{range_lbl}</code> · Mode: <i>{mode_lbl}</i>",
+        reply_markup=_af_stop_keyboard(),
+    )
+    _launch_batch_task(
+        _run_ordered_batch_forward(
+            message.bot, status, src_raw, tgt_raw, start_id, end_id, probe_after_end=False
+        )
+    )
+
+
+@router.message(F.chat.type == "private", F.forward_origin | F.forward_from_chat)
+async def on_owner_forwarded_channel_file(message: Message) -> None:
+    """When the owner forwards a channel file/post to the bot DM, ask Accept/Cancel to copy ALL old files (1 -> last) in exact order."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    fwd_cid, fwd_title, fwd_mid = _extract_forwarded_channel_post(message)
+    if not fwd_cid or not fwd_mid:
+        return
+    src_raw = (await get_bot_setting("autoforward_source_id", "")).strip()
+    tgt_raw = (await get_bot_setting("autoforward_target_id", "")).strip()
+    if not src_raw:
+        await message.answer(
+            f"<b>🔀 {fmt('CHANNEL POST DETECTED')}</b>\n{DIVIDER}\n"
+            f"Channel: <b>{escape(fwd_title)}</b> (<code>{fwd_cid}</code>)\n"
+            f"Post ID: <code>{fwd_mid}</code>\n\n"
+            f"<i>Set your 1st & 2nd channels first:</i>\n"
+            f"• <code>/setsource {fwd_cid}</code> (1st — Old Files Channel)\n"
+            f"• <code>/settarget -100...</code> (2nd — Target Channel)"
+        )
+        return
+    if str(fwd_cid) != src_raw:
+        await message.answer(
+            f"<b>ℹ️ Forwarded post is from a different channel.</b>\n"
+            f"Channel: <b>{escape(fwd_title)}</b> (<code>{fwd_cid}</code>) · Post ID: <code>{fwd_mid}</code>\n"
+            f"Current 1st Source: <code>{escape(src_raw)}</code>\n\n"
+            f"<i>To switch Source to this channel:</i> <code>/setsource {fwd_cid}</code>"
+        )
+        return
+    if not tgt_raw or tgt_raw == src_raw:
+        await message.answer(
+            f"<b>⚠️ Source channel matched, but 2nd Target channel is not set!</b>\n"
+            f"Connect Target first: <code>/settarget -100...</code>"
+        )
+        return
+    src_title = (await get_bot_setting("autoforward_source_title", fwd_title)).strip()
+    tgt_title = (await get_bot_setting("autoforward_target_title", tgt_raw)).strip()
+    hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    mode_lbl = "Hide Sender ON (Copy Mode — No Forward Tag)" if hide_sender else "Forward Tag ON"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text=f"✅  Accept — Forward ALL (1 → {fwd_mid}+)",
+                callback_data=f"afold:all:{fwd_mid}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"▶️  From This File ({fwd_mid} → Latest)",
+                callback_data=f"afold:from:{fwd_mid}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(text="❌  Cancel", callback_data="afold:cancel"),
+        ],
+    ])
+    await message.answer(
+        f"<b>📦 {fmt('ACCEPT OLD FILES FORWARD?')}</b>\n{DIVIDER}\n"
+        f"<b>1️⃣  Source (Old Files):</b> <code>{escape(src_title)}</code>\n"
+        f"        <b>⬇️</b>\n"
+        f"<b>2️⃣  Target (Send To):</b> <code>{escape(tgt_title)}</code>\n\n"
+        f"<b>◈</b>  Detected Post ID: <code>{fwd_mid}</code>\n"
+        f"<b>◈</b>  Mode: <i>{mode_lbl}</i>\n"
+        f"<b>◈</b>  Order: <b>First file (1) → Last file ({fwd_mid}+) in exact order</b>\n\n"
+        f"<i>Tap <b>Accept</b> below to copy every old file without missing any (deleted gaps skipped automatically).</i>",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data.startswith("afold:"))
+async def cb_afold_action(call: CallbackQuery) -> None:
+    if not OWNER_ID or not call.from_user or call.from_user.id != OWNER_ID:
+        await call.answer("Owner only.", show_alert=True)
+        return
+    data = call.data or ""
+    if data == "afold:cancel":
+        await call.answer("Cancelled.")
+        try:
+            await call.message.edit_text("<i>❌ Old files forward cancelled.</i>")
+        except Exception:
+            pass
+        return
+    if data == "afold:stop":
+        await _stop_forwardold(call)
+        return
+    if _AF_BATCH_RUNNING:
+        await call.answer("Already running! Tap Stop first.", show_alert=True)
+        return
+    parts = data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        await call.answer("Invalid action.", show_alert=True)
+        return
+    mode, mid = parts[1], int(parts[2])
+    src_raw = (await get_bot_setting("autoforward_source_id", "")).strip()
+    tgt_raw = (await get_bot_setting("autoforward_target_id", "")).strip()
+    if not src_raw or not tgt_raw or src_raw == tgt_raw:
+        await call.answer("Connect BOTH Source (1st) and Target (2nd) channels first!", show_alert=True)
+        return
+    src_title = (await get_bot_setting("autoforward_source_title", src_raw)).strip()
+    tgt_title = (await get_bot_setting("autoforward_target_title", tgt_raw)).strip()
+    hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    mode_lbl = "Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON"
+    start_id = 1 if mode == "all" else mid
+    end_id = mid if mode == "all" else None
+    range_lbl = f"1 → {mid}+ (ordered)" if mode == "all" else f"{mid} → Latest (ordered)"
+    await call.answer("Accepted! Starting ordered copy...")
+    try:
+        status_msg = await call.message.edit_text(
+            f"<b>📦 {fmt('OLD FILES FORWARD STARTED')}</b>\n"
+            f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
+            f"Range: <code>{range_lbl}</code> · Mode: <i>{mode_lbl}</i>",
+            reply_markup=_af_stop_keyboard(),
+        )
+    except Exception:
+        status_msg = await call.message.answer(
+            f"<b>📦 {fmt('OLD FILES FORWARD STARTED')}</b>\n"
+            f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
+            f"Range: <code>{range_lbl}</code> · Mode: <i>{mode_lbl}</i>",
+            reply_markup=_af_stop_keyboard(),
+        )
+    _launch_batch_task(
+        _run_ordered_batch_forward(
+            call.bot,
+            status_msg,
+            src_raw,
+            tgt_raw,
+            start_id=start_id,
+            end_id=end_id,
+            probe_after_end=True,
+        )
+    )
+
+
+@router.message(Command("forwardold", "forwardall", "copyold", ignore_case=True))
+async def cmd_forward_old(message: Message, command: CommandObject) -> None:
+    """Owner-only: copy/forward existing OLD files from Source (1st) to Target (2nd) channel."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    args = (command.args or "").strip()
+    if (message.text or "").lower().startswith("/forwardall") and not args:
+        args = "1"
+    await _start_forwardold_from_args(message, args)
+
+
+@router.message(Command("forwardstop", ignore_case=True))
+async def cmd_forward_stop(message: Message) -> None:
+    """Owner-only: stop an active /forwardold batch copy."""
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    await _stop_forwardold(message)
 
 
 @router.channel_post()
