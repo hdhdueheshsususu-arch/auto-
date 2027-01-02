@@ -138,7 +138,7 @@ async def main() -> None:
             await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
         except Exception as exc:
             logging.warning("Could not set bot menu commands: %s", exc)
-        await bot.delete_webhook(drop_pending_updates=True)
+        await bot.delete_webhook(drop_pending_updates=False)
         allowed = list(dp.resolve_used_update_types())
         if "chat_join_request" not in allowed:
             allowed.append("chat_join_request")
