@@ -3880,9 +3880,35 @@ def format_latest_ott_list(items: list[dict]) -> tuple[str, InlineKeyboardMarkup
     return text, kb
 
 
+async def _get_autoforward_blocked_refs() -> set[str]:
+    blocked: set[str] = set()
+    for key in (
+        "autoforward_source_id",
+        "autoforward_target_id",
+        "autoforward_source_uname",
+        "autoforward_target_uname",
+    ):
+        val = (await get_bot_setting(key, "")).strip().lower()
+        if val:
+            blocked.add(val)
+    return blocked
+
+
+async def is_autoforward_channel(channel_ref: str) -> bool:
+    ref = (channel_ref or "").strip().lower()
+    if not ref:
+        return False
+    blocked = await _get_autoforward_blocked_refs()
+    return ref in blocked
+
+
 async def get_active_updates_channel() -> str:
     stored = (await get_bot_setting("updates_channel_id", "")).strip()
-    return stored or UPDATES_CHANNEL_ID
+    ch = stored or UPDATES_CHANNEL_ID
+    if ch and await is_autoforward_channel(ch):
+        logger.warning("Blocked updates/news post to Auto Forward channel: %s", ch)
+        return ""
+    return ch
 
 
 async def is_autopost_enabled() -> bool:
