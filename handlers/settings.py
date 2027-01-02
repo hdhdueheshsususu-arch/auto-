@@ -404,6 +404,47 @@ async def cb_owner_panel(call: CallbackQuery, state: FSMContext) -> None:
         await call.answer()
         return
 
+    if action == "af_swap":
+        from database.db import get_bot_setting, set_bot_setting
+        from handlers.admin import render_autoforward_status
+        s_id = (await get_bot_setting("autoforward_source_id", "")).strip()
+        s_title = (await get_bot_setting("autoforward_source_title", "")).strip()
+        s_uname = (await get_bot_setting("autoforward_source_uname", "")).strip()
+        t_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+        t_title = (await get_bot_setting("autoforward_target_title", "")).strip()
+        t_uname = (await get_bot_setting("autoforward_target_uname", "")).strip()
+        if not s_id and not t_id:
+            await call.answer("No channels connected yet.", show_alert=True)
+            return
+        await set_bot_setting("autoforward_source_id", t_id)
+        await set_bot_setting("autoforward_source_title", t_title)
+        await set_bot_setting("autoforward_source_uname", t_uname)
+        await set_bot_setting("autoforward_target_id", s_id)
+        await set_bot_setting("autoforward_target_title", s_title)
+        await set_bot_setting("autoforward_target_uname", s_uname)
+        text, kb = await render_autoforward_status()
+        await _edit_or_send(call, text, kb)
+        await call.answer("Swapped Source 1st <-> Target 2nd!", show_alert=True)
+        return
+
+    if action in ("af_clear_src", "af_clear_tgt", "af_clear_all"):
+        from database.db import set_bot_setting
+        from handlers.admin import render_autoforward_status
+        await set_bot_setting("autoforward_enabled", "0")
+        if action in ("af_clear_src", "af_clear_all"):
+            await set_bot_setting("autoforward_source_id", "")
+            await set_bot_setting("autoforward_source_title", "")
+            await set_bot_setting("autoforward_source_uname", "")
+        if action in ("af_clear_tgt", "af_clear_all"):
+            await set_bot_setting("autoforward_target_id", "")
+            await set_bot_setting("autoforward_target_title", "")
+            await set_bot_setting("autoforward_target_uname", "")
+        text, kb = await render_autoforward_status()
+        await _edit_or_send(call, text, kb)
+        msg = "Cleared Source (1st)!" if action == "af_clear_src" else ("Cleared Target (2nd)!" if action == "af_clear_tgt" else "Reset both channels!")
+        await call.answer(f"{msg} Auto Forward paused.", show_alert=True)
+        return
+
     if action == "autopost_toggle":
         from database.db import set_bot_setting
         from utils.releases import is_autopost_enabled
