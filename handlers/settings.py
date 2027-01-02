@@ -133,6 +133,15 @@ async def _render_owner_panel(target) -> None:
     dm_on = (await get_bot_setting("joinreq_mandatory_dm", "1")).strip() != "0"
     jr_app = int((await get_bot_setting("joinreq_approved_count", "0")) or "0")
     jr_dm = int((await get_bot_setting("joinreq_dm_sent_count", "0")) or "0")
+    af_on = (await get_bot_setting("autoforward_enabled", "0")).strip() == "1"
+    af_hs = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    af_src_id = (await get_bot_setting("autoforward_source_id", "")).strip()
+    af_src_title = (await get_bot_setting("autoforward_source_title", "")).strip()
+    af_tgt_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+    af_tgt_title = (await get_bot_setting("autoforward_target_title", "")).strip()
+    af_cnt = int((await get_bot_setting("autoforward_count", "0")) or "0")
+    af_src_lbl = af_src_title or af_src_id
+    af_tgt_lbl = af_tgt_title or af_tgt_id
     try:
         text = owner_panel_text(
             groups,
@@ -143,6 +152,11 @@ async def _render_owner_panel(target) -> None:
             mandatory_dm_enabled=dm_on,
             jr_approved=jr_app,
             jr_dm_sent=jr_dm,
+            af_enabled=af_on,
+            af_hide_sender=af_hs,
+            af_source_label=af_src_lbl,
+            af_target_label=af_tgt_lbl,
+            af_count=af_cnt,
         )
     except TypeError:
         text = owner_panel_text(groups, stats)
@@ -152,6 +166,8 @@ async def _render_owner_panel(target) -> None:
             autopost_enabled=ap,
             joinreq_enabled=jr_on,
             mandatory_dm_enabled=dm_on,
+            af_enabled=af_on,
+            af_hide_sender=af_hs,
         )
     except TypeError:
         kb = owner_panel_keyboard(groups)
@@ -356,6 +372,36 @@ async def cb_owner_panel(call: CallbackQuery, state: FSMContext) -> None:
         await set_bot_setting("joinreq_mandatory_dm", "1" if new_val else "0")
         await _render_owner_panel(call)
         await call.answer(f"Mandatory DM Mode {'ENABLED' if new_val else 'DISABLED'}!", show_alert=True)
+        return
+
+    if action == "af_toggle":
+        from database.db import get_bot_setting, set_bot_setting
+        cur = (await get_bot_setting("autoforward_enabled", "0")).strip() == "1"
+        src_id = (await get_bot_setting("autoforward_source_id", "")).strip()
+        tgt_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+        if not cur and (not src_id or not tgt_id):
+            await call.answer("Connect BOTH Source (1st) and Target (2nd) channels first! Use /setsource & /settarget.", show_alert=True)
+            return
+        new_val = not cur
+        await set_bot_setting("autoforward_enabled", "1" if new_val else "0")
+        await _render_owner_panel(call)
+        await call.answer(f"Auto Forward {'ENABLED' if new_val else 'DISABLED'}!", show_alert=True)
+        return
+
+    if action == "af_hidesender_toggle":
+        from database.db import get_bot_setting, set_bot_setting
+        cur = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+        new_val = not cur
+        await set_bot_setting("autoforward_hide_sender", "1" if new_val else "0")
+        await _render_owner_panel(call)
+        await call.answer(f"Hide Sender Name {'ENABLED (Copy Mode)' if new_val else 'DISABLED (Forward Tag)'}!", show_alert=True)
+        return
+
+    if action == "af_info":
+        from handlers.admin import render_autoforward_status
+        text, kb = await render_autoforward_status()
+        await _edit_or_send(call, text, kb)
+        await call.answer()
         return
 
     if action == "autopost_toggle":
