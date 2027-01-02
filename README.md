@@ -14,9 +14,10 @@ Luxury movie management & group automation bot built with `aiogram 3` and `aiosq
    python main.py
    ```
 
-## Keyless IMDb
-- Works immediately **even with `OMDB_API_KEY` blank** using IMDb's public suggestion JSON + Apple iTunes synopsis metadata.
-- Add a free `OMDB_API_KEY` later to automatically unlock full IMDb ratings and runtime.
+## Keyless IMDb & Optional OTT Keys
+- Works immediately **even with `OMDB_API_KEY` and `WATCHMODE_API_KEY` blank** using IMDb's public suggestion JSON + Apple iTunes + JustWatch + verified RSS.
+- Add a free `OMDB_API_KEY` later to unlock full IMDb ratings and runtime.
+- Add `WATCHMODE_API_KEY` (from https://api.watchmode.com/) in your host's Environment Variables to include Watchmode OTT streaming releases (supports both paid `/v1/releases/` and free-tier `/v1/list-titles/` fallback automatically with hourly quota protection).
 
 ## MongoDB (Old Members for /stats & /broadcast)
 Paste your MongoDB connection string in `.env` (or your host's Environment Variables):
@@ -31,3 +32,8 @@ MONGO_USERS_COLLECTION=users
 
 ## Instant Banner Speed
 Send your GIF to your bot in Telegram, reply with `/fileid`, and paste that string into `BANNER_FILE_ID` in `.env`.
+
+## Auto Join Request + Mandatory DM
+- Add the bot as **Admin** in your channel/group with **Invite Users via Link** permission ON.
+- Turn on **Approve new members / Request to join** on your invite link.
+- The bot automatically sends a DM via Telegram's temporary `user_chat_id` **before** approving the request so the bot chat appears in the member's Telegram list without needing `/start` first.
