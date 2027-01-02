@@ -1278,6 +1278,12 @@ async def cmd_forward(message: Message, command: CommandObject) -> None:
                 await set_bot_setting("autoforward_hide_sender", "1")
             elif val in ("off", "disable", "0"):
                 await set_bot_setting("autoforward_hide_sender", "0")
+        elif sub in ("desc", "description", "caption", "captions"):
+            val = rest.lower()
+            if val in ("off", "hide", "strip", "remove", "0", "none"):
+                await set_bot_setting("autoforward_strip_caption", "1")
+            elif val in ("on", "show", "keep", "1"):
+                await set_bot_setting("autoforward_strip_caption", "0")
         elif sub in ("swap", "switch", "reverse"):
             s_id = (await get_bot_setting("autoforward_source_id", "")).strip()
             s_title = (await get_bot_setting("autoforward_source_title", "")).strip()
@@ -1390,21 +1396,40 @@ async def _stop_forwardold(target) -> None:
         await target.answer("<b>⏹ Stopping old-files batch forward...</b>")
 
 
+_AF_RATE_PER_MINUTE = 40
+_AF_SLOT_SECONDS = 60.0 / _AF_RATE_PER_MINUTE  # 1.50s per copied file = exactly 40 files/min
+
+
 async def _copy_or_forward_one(
     bot,
     src_id: int,
     tgt_id: int,
     msg_id: int,
     hide_sender: bool,
+    strip_caption: bool = True,
 ) -> str:
     """Returns 'ok', 'skip' (missing/deleted/service message), or 'fail'.
-    Retries FloodWait independently so zero files are dropped under rate limits."""
+    Retries FloodWait independently so zero files are dropped under rate limits.
+    When strip_caption=True with hide_sender=True, sends caption='' so ONLY the built-in file name remains."""
     flood_retries = 0
     err_retries = 0
+    use_strip = bool(strip_caption)
     while True:
         try:
             if hide_sender:
-                await bot.copy_message(chat_id=tgt_id, from_chat_id=src_id, message_id=msg_id)
+                if use_strip:
+                    await bot.copy_message(
+                        chat_id=tgt_id,
+                        from_chat_id=src_id,
+                        message_id=msg_id,
+                        caption="",
+                    )
+                else:
+                    await bot.copy_message(
+                        chat_id=tgt_id,
+                        from_chat_id=src_id,
+                        message_id=msg_id,
+                    )
             else:
                 await bot.forward_message(chat_id=tgt_id, from_chat_id=src_id, message_id=msg_id)
             return "ok"
@@ -1416,6 +1441,10 @@ async def _copy_or_forward_one(
             await asyncio.sleep(float(getattr(exc, "retry_after", 1)) + 0.6)
         except TelegramBadRequest as exc:
             err = str(exc).lower()
+            if use_strip and hide_sender and any(k in err for k in ("caption", "parse", "entity")):
+                # Fallback once without caption kwarg for special message types
+                use_strip = False
+                continue
             if any(k in err for k in ("not found", "message to copy", "message to forward", "can't be copied", "can't be forwarded", "empty", "deleted", "service")):
                 return "skip"
             logger.warning("Old-forward bad request src=%s tgt=%s msg=%s: %s", src_id, tgt_id, msg_id, exc)
@@ -1447,13 +1476,18 @@ async def _run_ordered_batch_forward(
     end_id: int | None,
     probe_after_end: bool = False,
 ) -> None:
-    """Strictly copy messages in exact ascending order (start_id -> end_id) with NO gaps skipped early.
-    When probe_after_end=True, keeps probing past end_id until 40 consecutive empty IDs so newer files are also caught."""
+    """Strictly copy messages in exact ascending order (start_id -> end_id) at 40 files/minute (1.5s/file)
+    with NO gaps skipped early and descriptions stripped (File Name Only) by default."""
     global _AF_BATCH_STOP, _AF_BATCH_RUNNING
     hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    strip_caption = (await get_bot_setting("autoforward_strip_caption", "1")).strip() != "0"
     src_title = (await get_bot_setting("autoforward_source_title", src_raw)).strip()
     tgt_title = (await get_bot_setting("autoforward_target_title", tgt_raw)).strip()
-    mode_lbl = "Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON"
+    mode_lbl = (
+        "File Name Only · Hide Sender ON"
+        if (hide_sender and strip_caption)
+        else ("Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON")
+    )
     range_lbl = (
         f"{start_id} → {end_id}+ (ordered)"
         if (end_id is not None and probe_after_end)
@@ -1468,6 +1502,7 @@ async def _run_ordered_batch_forward(
     last_id = start_id
     last_copied_id = 0
     stopped = False
+    batch_started = time.monotonic()
     try:
         src_int = int(src_raw)
         tgt_int = int(tgt_raw)
@@ -1479,7 +1514,10 @@ async def _run_ordered_batch_forward(
             if end_id is not None and not probe_after_end and msg_id > end_id:
                 break
             last_id = msg_id
-            res = await _copy_or_forward_one(bot, src_int, tgt_int, msg_id, hide_sender)
+            slot_start = time.monotonic()
+            res = await _copy_or_forward_one(
+                bot, src_int, tgt_int, msg_id, hide_sender, strip_caption=strip_caption
+            )
             if res == "ok":
                 copied += 1
                 last_copied_id = msg_id
@@ -1487,17 +1525,24 @@ async def _run_ordered_batch_forward(
                 await _inc_bot_counter("autoforward_count")
                 await set_bot_setting("autoforward_last_id", str(msg_id))
                 if copied % 10 == 0 or copied == 1:
+                    elapsed_min = max((time.monotonic() - batch_started) / 60.0, 1.0 / 60.0)
+                    avg_rate = copied / elapsed_min
                     try:
                         await status_msg.edit_text(
                             f"<b>📦 {fmt('OLD FILES FORWARDING IN ORDER...')}</b>\n"
                             f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
                             f"At ID: <code>{msg_id}</code> ({range_lbl})\n"
+                            f"Speed: <code>{avg_rate:.1f}/min</code> (Target: <code>{_AF_RATE_PER_MINUTE}/min</code>)\n"
+                            f"Mode: <i>{mode_lbl}</i>\n"
                             f"✅ Copied: <code>{copied}</code> · ⏭ Skipped: <code>{skipped}</code> · ❌ Failed: <code>{failed}</code>",
                             reply_markup=_af_stop_keyboard(),
                         )
                     except Exception:
                         pass
-                await asyncio.sleep(0.7)
+                # Exact monotonic pacing: 1.50s per copied file = 40 files/minute consistently
+                wait_s = _AF_SLOT_SECONDS - (time.monotonic() - slot_start)
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
             elif res == "skip":
                 skipped += 1
                 consecutive_empty += 1
@@ -1518,6 +1563,8 @@ async def _run_ordered_batch_forward(
     finally:
         _AF_BATCH_RUNNING = False
         _AF_BATCH_STOP = False
+    total_sec = max(time.monotonic() - batch_started, 0.1)
+    avg_rate_final = copied / (total_sec / 60.0)
     hdr = "OLD FILES FORWARD STOPPED" if stopped else "ALL OLD FILES FORWARDED"
     resume_note = (
         f"\n<i>Resume anytime:</i> <code>/forwardold {last_copied_id + 1}</code>"
@@ -1530,6 +1577,7 @@ async def _run_ordered_batch_forward(
             f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
             f"Range: <code>{range_lbl}</code> · Last ID: <code>{last_id}</code>\n"
             f"Mode: <i>{mode_lbl}</i>\n"
+            f"Speed: <code>{avg_rate_final:.1f}/min</code> · Time: <code>{int(total_sec)}s</code>\n"
             f"✅ Copied: <code>{copied}</code>\n"
             f"⏭ Skipped (deleted/service): <code>{skipped}</code>\n"
             f"❌ Failed: <code>{failed}</code>{resume_note}"
@@ -1704,7 +1752,12 @@ async def _commit_and_start_wizard_forward(
         await set_bot_setting("updates_channel_id", "")
         await set_bot_setting("autopost_enabled", "0")
     hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
-    mode_lbl = "Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON"
+    strip_caption = (await get_bot_setting("autoforward_strip_caption", "1")).strip() != "0"
+    mode_lbl = (
+        "File Name Only · Hide Sender ON"
+        if (hide_sender and strip_caption)
+        else ("Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON")
+    )
     eff_end = end_id if end_id is not None else (None if start_id > 1 else last_mid)
     range_lbl = (
         f"{start_id} → Latest (ordered)"
@@ -1714,9 +1767,10 @@ async def _commit_and_start_wizard_forward(
     start_txt = (
         f"<b>📦 {fmt('OLD FILES FORWARD STARTED')}</b>\n"
         f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
-        f"Range: <code>{range_lbl}</code> · Mode: <i>{mode_lbl}</i>\n"
+        f"Range: <code>{range_lbl}</code> · Speed: <code>{_AF_RATE_PER_MINUTE} files/min</code>\n"
+        f"Mode: <i>{mode_lbl}</i>\n"
         f"Auto Forward: <b>ON</b> (new posts also copy automatically)\n"
-        f"<i>Copying EVERY file from #{start_id} to latest in exact order (no file missed).</i>"
+        f"<i>Copying EVERY file from #{start_id} to latest in exact order — no description, file names only.</i>"
     )
     if edit_existing:
         try:
@@ -2060,15 +2114,25 @@ async def on_channel_post_autoforward(message: Message) -> None:
     if str(message.chat.id) != src_id:
         return
     hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    strip_caption = (await get_bot_setting("autoforward_strip_caption", "1")).strip() != "0"
+    use_strip = strip_caption
     ok = False
     for attempt in range(1, 4):
         try:
             if hide_sender:
-                await message.bot.copy_message(
-                    chat_id=int(tgt_id),
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                )
+                if use_strip:
+                    await message.bot.copy_message(
+                        chat_id=int(tgt_id),
+                        from_chat_id=message.chat.id,
+                        message_id=message.message_id,
+                        caption="",
+                    )
+                else:
+                    await message.bot.copy_message(
+                        chat_id=int(tgt_id),
+                        from_chat_id=message.chat.id,
+                        message_id=message.message_id,
+                    )
             else:
                 await message.bot.forward_message(
                     chat_id=int(tgt_id),
@@ -2077,14 +2141,21 @@ async def on_channel_post_autoforward(message: Message) -> None:
                 )
             ok = True
             logger.info(
-                "Auto-forward OK: src=%s -> tgt=%s msg=%s hide_sender=%s",
-                src_id, tgt_id, message.message_id, hide_sender,
+                "Auto-forward OK: src=%s -> tgt=%s msg=%s hide_sender=%s strip_caption=%s",
+                src_id, tgt_id, message.message_id, hide_sender, use_strip,
             )
             break
         except TelegramRetryAfter as exc:
             await asyncio.sleep(float(getattr(exc, "retry_after", 1)) + 0.5)
-        except (TelegramForbiddenError, TelegramBadRequest) as exc:
-            logger.warning("Auto-forward blocked/bad request src=%s tgt=%s msg=%s: %s", src_id, tgt_id, message.message_id, exc)
+        except TelegramBadRequest as exc:
+            err = str(exc).lower()
+            if use_strip and hide_sender and any(k in err for k in ("caption", "parse", "entity")):
+                use_strip = False
+                continue
+            logger.warning("Auto-forward bad request src=%s tgt=%s msg=%s: %s", src_id, tgt_id, message.message_id, exc)
+            break
+        except TelegramForbiddenError as exc:
+            logger.warning("Auto-forward blocked src=%s tgt=%s msg=%s: %s", src_id, tgt_id, message.message_id, exc)
             break
         except Exception as exc:
             if attempt < 3:
