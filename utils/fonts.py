@@ -479,6 +479,11 @@ def owner_panel_text(
     mandatory_dm_enabled: bool = True,
     jr_approved: int = 0,
     jr_dm_sent: int = 0,
+    af_enabled: bool = False,
+    af_hide_sender: bool = True,
+    af_source_label: str = "",
+    af_target_label: str = "",
+    af_count: int = 0,
 ) -> str:
     total_groups = len(groups)
     active_idel = sum(1 for g in groups if g.get("instant_delete_enabled"))
@@ -487,6 +492,10 @@ def owner_panel_text(
     ap_label = "ON" if autopost_enabled else "OFF"
     jr_label = "ON" if joinreq_enabled else "OFF"
     dm_label = "ON" if mandatory_dm_enabled else "OFF"
+    af_label = "ON" if af_enabled else "OFF"
+    hs_label = "ON" if af_hide_sender else "OFF"
+    src_lbl = escape(af_source_label) if af_source_label else "Not Set (/setsource)"
+    tgt_lbl = escape(af_target_label) if af_target_label else "Not Set (/settarget)"
     return (
         f"<b>👑 {fmt(f'{BRAND_NAME.upper()} OWNER PANEL')}</b>\n"
         f"{DIVIDER}\n"
@@ -496,8 +505,10 @@ def owner_panel_text(
         f"<b>◈</b>  {fmt('Updates Channel')}: <code>{ch_label}</code> · <b>{ap_label}</b>\n"
         f"<b>◈</b>  {fmt('Auto Join Request')}: <b>{jr_label}</b> · {fmt('Mandatory DM')}: <b>{dm_label}</b>\n"
         f"<b>◈</b>  {fmt('Join Stats')}: <code>{jr_approved}</code> approved · <code>{jr_dm_sent}</code> DM sent\n"
+        f"<b>◈</b>  {fmt('Auto Forward')}: <b>{af_label}</b> · {fmt('Hide Sender')}: <b>{hs_label}</b> (<code>{af_count}</code>)\n"
+        f"<b>◈</b>  {fmt('Connector')}: <code>{src_lbl}</code> ➜ <code>{tgt_lbl}</code>\n"
         f"<b>◈</b>  {fmt('MongoDB')}: <b>{fmt(mongo_status)}</b>\n\n"
-        f"<blockquote>{fmt('Toggle 2-second auto delete, Auto Join Request + Mandatory DM, or OTT auto-posts below.')}\n"
+        f"<blockquote>{fmt('Toggle 2-second auto delete, Auto Join Request + Mandatory DM, Auto Forward (Hide Sender), or OTT auto-posts below.')}\n"
         f"<i>{fmt('Admins, Bot Owner & protected broadcasts are never deleted.')}</i></blockquote>"
     )
 
@@ -507,6 +518,8 @@ def owner_panel_keyboard(
     autopost_enabled: bool = False,
     joinreq_enabled: bool = True,
     mandatory_dm_enabled: bool = True,
+    af_enabled: bool = False,
+    af_hide_sender: bool = True,
 ) -> InlineKeyboardMarkup:
     ap_icon = "🟢" if autopost_enabled else "🔴"
     ap_lbl = "ON" if autopost_enabled else "OFF"
@@ -514,6 +527,10 @@ def owner_panel_keyboard(
     jr_lbl = "ON" if joinreq_enabled else "OFF"
     dm_icon = "🟢" if mandatory_dm_enabled else "🔴"
     dm_lbl = "ON" if mandatory_dm_enabled else "OFF"
+    af_icon = "🟢" if af_enabled else "🔴"
+    af_lbl = "ON" if af_enabled else "OFF"
+    hs_icon = "🟢" if af_hide_sender else "🔴"
+    hs_lbl = "ON" if af_hide_sender else "OFF"
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -523,6 +540,22 @@ def owner_panel_keyboard(
             InlineKeyboardButton(
                 text=f"{dm_icon}  {fmt('Mandatory DM')}: {dm_lbl}",
                 callback_data="own:joinreq_dm_toggle",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"{af_icon}  {fmt('Auto Forward')}: {af_lbl}",
+                callback_data="own:af_toggle",
+            ),
+            InlineKeyboardButton(
+                text=f"{hs_icon}  {fmt('Hide Sender')}: {hs_lbl}",
+                callback_data="own:af_hidesender_toggle",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"🔀  {fmt('Forward Connector Info')}",
+                callback_data="own:af_info",
             ),
         ],
         [
