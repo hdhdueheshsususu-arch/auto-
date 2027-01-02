@@ -340,9 +340,39 @@ def _spawn_bg_task(coro) -> None:
 
 
 async def _on_channel_connected(bot, chat_id: int, username: str | None, title: str) -> None:
-    from database.db import set_bot_setting
-    from utils.releases import post_new_updates_to_channel
+    from database.db import get_bot_setting, set_bot_setting
+    from utils.releases import is_autoforward_channel, post_new_updates_to_channel
     save_val = f"@{username}" if username else str(chat_id)
+    uname_ref = f"@{username.lower()}" if username else ""
+    if await is_autoforward_channel(str(chat_id)) or (uname_ref and await is_autoforward_channel(uname_ref)):
+        if OWNER_ID:
+            try:
+                await bot.send_message(
+                    OWNER_ID,
+                    f"🔀 <b>{fmt('AUTO FORWARD CHANNEL UPDATED')}</b>\n"
+                    f"Channel: <b>{escape(title)}</b> (<code>{escape(save_val)}</code>)\n"
+                    f"<i>News/OTT auto-post is BLOCKED on this channel.</i>",
+                )
+            except Exception:
+                pass
+        return
+    existing_ch = (await get_bot_setting("updates_channel_id", "")).strip()
+    if existing_ch and existing_ch.lower() not in (str(chat_id).lower(), uname_ref):
+        # Never overwrite an already-connected Updates Channel (protects Auto Forward Source/Target channels!)
+        if OWNER_ID:
+            try:
+                await bot.send_message(
+                    OWNER_ID,
+                    f"ℹ️ <b>{fmt('BOT MADE ADMIN IN CHANNEL')}</b>\n"
+                    f"Channel: <b>{escape(title)}</b> (<code>{escape(save_val)}</code>)\n"
+                    f"Updates Channel stayed: <code>{escape(existing_ch)}</code> (no news will post here).\n\n"
+                    f"<i>To use this channel for Auto Forward:</i>\n"
+                    f"• <code>/setsource {escape(str(chat_id))}</code> (1st — Files From)\n"
+                    f"• <code>/settarget {escape(str(chat_id))}</code> (2nd — Send To)",
+                )
+            except Exception:
+                pass
+        return
     await set_bot_setting("updates_channel_id", save_val)
     await set_bot_setting("autopost_enabled", "1")
     count, msg = await post_new_updates_to_channel(bot, force=True, max_posts=4)
@@ -352,7 +382,7 @@ async def _on_channel_connected(bot, chat_id: int, username: str | None, title: 
                 OWNER_ID,
                 f"✅ <b>{fmt('CHANNEL AUTO-CONNECTED')}</b>\n"
                 f"Channel: <b>{escape(title)}</b> (<code>{escape(save_val)}</code>)\n"
-                f"Auto-Post: <b>ON</b> (every 15 min · OTT, Upcoming, Trailers, News & Monthly Roundup)\n"
+                f"Auto-Post: <b>ON</b> (every 2 min · OTT, Upcoming, Trailers, News & Monthly Roundup)\n"
                 f"Initial batch: <i>{escape(msg)}</i>",
             )
         except Exception:
