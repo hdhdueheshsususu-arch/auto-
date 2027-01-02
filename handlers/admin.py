@@ -1325,17 +1325,37 @@ _AF_BATCH_TASK: asyncio.Task | None = None
 
 
 def _parse_msg_id_or_link(raw: str) -> int | None:
-    s = (raw or "").strip().rstrip("/")
+    s = (raw or "").strip().split("?", 1)[0].split("#", 1)[0].rstrip("/")
     if not s:
         return None
     if s.isdigit():
         val = int(s)
         return val if val > 0 else None
-    m = re.search(r"t\.me/(?:c/\d+|[A-Za-z0-9_]+)/(\d+)$", s)
+    m = re.search(r"t\.me/(?:c/\d+|[A-Za-z0-9_]+)(?:/\d+)?/(\d+)$", s)
     if m:
         val = int(m.group(1))
         return val if val > 0 else None
     return None
+
+
+def _parse_channel_post_link(raw: str) -> tuple[str | int | None, int | None]:
+    """Parse a Telegram channel post link into (chat_ref, message_id).
+    Supports private (t.me/c/1234567890/42) and public (t.me/mychannel/42) links, with optional topic/query."""
+    s = (raw or "").strip()
+    if not s:
+        return None, None
+    s = s.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    m_priv = re.search(r"(?:^|//|www\.)t\.me/c/(\d+)(?:/\d+)?/(\d+)$", s, re.IGNORECASE)
+    if m_priv:
+        mid = int(m_priv.group(2))
+        return (int(f"-100{m_priv.group(1)}"), mid) if mid > 0 else (None, None)
+    m_pub = re.search(r"(?:^|//|www\.)t\.me/([A-Za-z][A-Za-z0-9_]{3,})(?:/\d+)?/(\d+)$", s, re.IGNORECASE)
+    if m_pub:
+        uname = m_pub.group(1).lower()
+        if uname not in ("c", "joinchat", "addstickers", "share", "s", "proxy", "socks", "iv", "login"):
+            mid = int(m_pub.group(2))
+            return (f"@{uname}", mid) if mid > 0 else (None, None)
+    return None, None
 
 
 def _extract_forwarded_channel_post(message: Message) -> tuple[int | None, str, int | None]:
@@ -1588,71 +1608,318 @@ async def _start_forwardold_from_args(message: Message, raw_args: str) -> None:
     )
 
 
-@router.message(F.chat.type == "private", F.forward_origin | F.forward_from_chat)
-async def on_owner_forwarded_channel_file(message: Message) -> None:
-    """When the owner forwards a channel file/post to the bot DM, ask Accept/Cancel to copy ALL old files (1 -> last) in exact order."""
+_PENDING_AF_WIZARD: dict[int, dict] = {}
+
+
+def _is_owner_af_target_reply(message: Message) -> bool:
     if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return False
+    if not message.chat or message.chat.type != "private":
+        return False
+    if message.from_user.id not in _PENDING_AF_WIZARD:
+        return False
+    txt = (message.text or "").strip()
+    if txt.startswith("/"):
+        return False
+    return bool(
+        txt
+        or getattr(message, "forward_origin", None) is not None
+        or getattr(message, "forward_from_chat", None) is not None
+    )
+
+
+def _is_owner_private_post_link(message: Message) -> bool:
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return False
+    if not message.chat or message.chat.type != "private":
+        return False
+    txt = (message.text or "").strip()
+    if not txt or txt.startswith("/"):
+        return False
+    chat_ref, mid = _parse_channel_post_link(txt)
+    return bool(chat_ref is not None and mid is not None)
+
+
+def _is_owner_private_forwarded(message: Message) -> bool:
+    if not OWNER_ID or not message.from_user or message.from_user.id != OWNER_ID:
+        return False
+    if not message.chat or message.chat.type != "private":
+        return False
+    return bool(
+        getattr(message, "forward_origin", None) is not None
+        or getattr(message, "forward_from_chat", None) is not None
+    )
+
+
+async def _commit_and_start_wizard_forward(
+    bot,
+    reply_target,
+    owner_id: int,
+    src_raw: str,
+    src_title: str,
+    src_uname: str,
+    tgt_raw: str,
+    tgt_title: str,
+    tgt_uname: str,
+    last_mid: int,
+    edit_existing: bool = False,
+    start_id: int = 1,
+    end_id: int | None = None,
+) -> None:
+    if _AF_BATCH_RUNNING:
+        await reply_target.answer(
+            "<b>⚠️ Old-files batch forward is already running!</b>",
+            reply_markup=_af_stop_keyboard(),
+        )
         return
+    if src_raw == tgt_raw:
+        await reply_target.answer("<b>⚠️ Target channel cannot be the same as Source channel! Send a different Target channel ID.</b>")
+        return
+    # Verify bot can access both channels before launching
+    for label, ref in (("Source (1st)", int(src_raw)), ("Target (2nd)", int(tgt_raw))):
+        try:
+            chat = await bot.get_chat(ref)
+            if label.startswith("Source") and not src_uname and getattr(chat, "username", None):
+                src_uname = f"@{chat.username.lower()}"
+            if label.startswith("Target") and not tgt_uname and getattr(chat, "username", None):
+                tgt_uname = f"@{chat.username.lower()}"
+        except Exception as exc:
+            await reply_target.answer(
+                f"<b>⚠️ Bot cannot access {label} channel!</b>\n"
+                f"Make sure the bot is <b>Admin</b> (Post Messages ON in Target).\n<code>{escape(str(exc))}</code>"
+            )
+            return
+    _PENDING_AF_WIZARD.pop(owner_id, None)
+    await set_bot_setting("autoforward_source_id", src_raw)
+    await set_bot_setting("autoforward_source_title", src_title)
+    await set_bot_setting("autoforward_source_uname", src_uname)
+    await set_bot_setting("autoforward_target_id", tgt_raw)
+    await set_bot_setting("autoforward_target_title", tgt_title)
+    await set_bot_setting("autoforward_target_uname", tgt_uname)
+    await set_bot_setting("autoforward_enabled", "1")
+    # Strictly block News/OTT updates on BOTH Auto Forward channels
+    cur_updates = (await get_bot_setting("updates_channel_id", "")).strip().lower()
+    blocked_now = {x.lower() for x in (src_raw, tgt_raw, src_uname, tgt_uname) if x}
+    if cur_updates and cur_updates in blocked_now:
+        await set_bot_setting("updates_channel_id", "")
+        await set_bot_setting("autopost_enabled", "0")
+    hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    mode_lbl = "Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON"
+    eff_end = end_id if end_id is not None else (None if start_id > 1 else last_mid)
+    range_lbl = (
+        f"{start_id} → Latest (ordered)"
+        if eff_end is None
+        else f"{start_id} → {eff_end}+ (ordered)"
+    )
+    start_txt = (
+        f"<b>📦 {fmt('OLD FILES FORWARD STARTED')}</b>\n"
+        f"<code>{escape(src_title)}</code> ➜ <code>{escape(tgt_title)}</code>\n"
+        f"Range: <code>{range_lbl}</code> · Mode: <i>{mode_lbl}</i>\n"
+        f"Auto Forward: <b>ON</b> (new posts also copy automatically)\n"
+        f"<i>Copying EVERY file from #{start_id} to latest in exact order (no file missed).</i>"
+    )
+    if edit_existing:
+        try:
+            status_msg = await reply_target.edit_text(start_txt, reply_markup=_af_stop_keyboard())
+        except Exception:
+            status_msg = await reply_target.answer(start_txt, reply_markup=_af_stop_keyboard())
+        if not hasattr(status_msg, "edit_text"):
+            status_msg = reply_target
+    else:
+        status_msg = await reply_target.answer(start_txt, reply_markup=_af_stop_keyboard())
+    _launch_batch_task(
+        _run_ordered_batch_forward(
+            bot,
+            status_msg,
+            src_raw,
+            tgt_raw,
+            start_id=start_id,
+            end_id=eff_end,
+            probe_after_end=True,
+        )
+    )
+
+
+@router.message(_is_owner_af_target_reply)
+async def on_owner_af_target_reply(message: Message) -> None:
+    """Step 2 of the wizard: owner sends the Target Channel ID (@username, post link, or forwarded post)."""
+    uid = message.from_user.id
+    wiz = _PENDING_AF_WIZARD.get(uid)
+    if not wiz:
+        return
+    raw_txt = (message.text or "").strip()
+    if raw_txt.lower() in ("cancel", "stop", "exit", "no"):
+        _PENDING_AF_WIZARD.pop(uid, None)
+        await message.answer("<i>❌ Cancelled.</i>")
+        return
+    link_ref, link_mid = _parse_channel_post_link(raw_txt)
+    # If owner forwards a post while waiting for Target:
+    if getattr(message, "forward_origin", None) is not None or getattr(message, "forward_from_chat", None) is not None:
+        fwd_cid, fwd_title, fwd_mid = _extract_forwarded_channel_post(message)
+        if not fwd_cid:
+            await message.answer("<b>⚠️ Could not read channel from that forwarded message.</b> Send the Target channel ID (e.g. <code>-100...</code>).")
+            return
+        if str(fwd_cid) == wiz["src_id"]:
+            # Owner forwarded another post from the SAME Source channel -> update latest post ID and re-prompt
+            wiz["last_mid"] = max(int(wiz.get("last_mid") or 1), int(fwd_mid or 1))
+            await message.answer(
+                f"<b>ℹ️ That's from the same Source channel</b> (<code>{escape(wiz['src_title'])}</code>).\n"
+                f"Updated latest Post ID: <code>{wiz['last_mid']}</code>\n\n"
+                f"Now send the <b>2nd TARGET channel ID</b> (e.g. <code>-100...</code>) or forward a post from the Target channel."
+            )
+            return
+        tgt_raw, tgt_title, tgt_uname = str(fwd_cid), fwd_title, ""
+    elif link_ref is not None and link_mid is not None:
+        tgt_raw, tgt_title, tgt_uname, err = await _resolve_channel_ref(message, str(link_ref))
+        if err:
+            await message.answer(f"<b>⚠️ {err}</b>\nSend the <b>Target channel ID</b> (e.g. <code>-100...</code>) or tap Cancel.")
+            return
+        if tgt_raw == wiz["src_id"]:
+            if wiz.get("from_link"):
+                wiz["start_id"] = int(link_mid)
+                wiz["last_mid"] = int(link_mid)
+                await message.answer(
+                    f"<b>ℹ️ Updated start post from link:</b> <code>#{link_mid}</code> in <code>{escape(wiz['src_title'])}</code>\n\n"
+                    f"Now send the <b>2nd TARGET channel ID</b> (e.g. <code>-100...</code>) or forward a post from Target."
+                )
+            else:
+                wiz["last_mid"] = max(int(wiz.get("last_mid") or 1), int(link_mid))
+                await message.answer(
+                    f"<b>ℹ️ That's from the same Source channel</b> (<code>{escape(wiz['src_title'])}</code>).\n"
+                    f"Updated latest Post ID: <code>{wiz['last_mid']}</code>\n\n"
+                    f"Now send the <b>2nd TARGET channel ID</b> (e.g. <code>-100...</code>) or forward a post from Target."
+                )
+            return
+    else:
+        tgt_raw, tgt_title, tgt_uname, err = await _resolve_channel_ref(message, raw_txt)
+        if err:
+            await message.answer(f"<b>⚠️ {err}</b>\nSend the <b>Target channel ID</b> (e.g. <code>-100...</code>) or tap Cancel.")
+            return
+    eff_start = int(wiz.get("start_id") or 1)
+    eff_end = None if wiz.get("from_link") else int(wiz["last_mid"])
+    logger.info("AF wizard starting: src=%s -> tgt=%s start_id=%s end_id=%s", wiz["src_id"], tgt_raw, eff_start, eff_end)
+    await _commit_and_start_wizard_forward(
+        message.bot,
+        message,
+        uid,
+        wiz["src_id"],
+        wiz["src_title"],
+        wiz.get("src_uname", ""),
+        tgt_raw,
+        tgt_title,
+        tgt_uname,
+        int(wiz["last_mid"]),
+        edit_existing=False,
+        start_id=eff_start,
+        end_id=eff_end,
+    )
+
+
+@router.message(_is_owner_private_post_link)
+async def on_owner_channel_post_link(message: Message) -> None:
+    """Owner pastes a Telegram channel post link (t.me/c/.../id or t.me/user/id) in bot DM:
+    Copies ALL files from that linked post onwards to Latest in exact order with Hide Sender ON."""
+    chat_ref, link_mid = _parse_channel_post_link(message.text or "")
+    if chat_ref is None or link_mid is None:
+        return
+    src_raw, src_title, src_uname, err = await _resolve_channel_ref(message, str(chat_ref))
+    if err:
+        await message.answer(
+            f"<b>⚠️ Bot cannot access that channel!</b>\n"
+            f"Make sure the bot is <b>Admin</b> in that channel.\n<code>{escape(err)}</code>"
+        )
+        return
+    uid = message.from_user.id
+    _PENDING_AF_WIZARD[uid] = {
+        "src_id": src_raw,
+        "src_title": src_title,
+        "src_uname": src_uname,
+        "start_id": int(link_mid),
+        "last_mid": int(link_mid),
+        "from_link": True,
+    }
+    logger.info("AF link wizard Step 1: owner=%s src=%s (%s) start_id=%s", uid, src_raw, src_title, link_mid)
+    saved_tgt_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+    saved_tgt_title = (await get_bot_setting("autoforward_target_title", saved_tgt_id)).strip()
+    hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
+    mode_lbl = "Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON"
+    has_saved_tgt = bool(saved_tgt_id and saved_tgt_id != src_raw)
+    rows: list[list[InlineKeyboardButton]] = []
+    if has_saved_tgt:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"✅  Forward #{link_mid} → Latest ({saved_tgt_title[:18]})",
+                callback_data=f"afold:use_saved_from:{link_mid}",
+            )
+        ])
+        rows.append([
+            InlineKeyboardButton(
+                text=f"⏪  Forward ALL #1 → Latest ({saved_tgt_title[:16]})",
+                callback_data=f"afold:use_saved_all:{link_mid}",
+            )
+        ])
+    rows.append([InlineKeyboardButton(text="❌  Cancel", callback_data="afold:cancel")])
+    saved_hint = (
+        f"\n• Tap <b>✅ Forward #{link_mid} → Latest</b> above (auto-enables Auto Forward), <b>OR</b>"
+        if has_saved_tgt
+        else ""
+    )
+    await message.answer(
+        f"<b>🔗 {fmt('POST LINK DETECTED — AUTO FORWARD?')}</b>\n{DIVIDER}\n"
+        f"<b>1️⃣  Source Channel:</b> <b>{escape(src_title)}</b> (<code>{src_raw}</code>)\n"
+        f"<b>◈</b>  Start From Post: <code>#{link_mid}</code> → <b>Latest</b> (exact order)\n"
+        f"<b>◈</b>  Mode: <i>{mode_lbl}</i>\n"
+        f"<b>◈</b>  News Block: <b>ON</b> (no news in either channel)\n\n"
+        f"<b>Next step:</b>{saved_hint}\n"
+        f"• <b>Send the Target Channel ID</b> (<code>-100...</code>, <code>@channel</code>, post link, or forward a post from Target).",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.message(_is_owner_private_forwarded)
+async def on_owner_forwarded_channel_file(message: Message) -> None:
+    """Step 1 of the wizard: owner forwards ANY file from their Source channel to the bot DM.
+    Bot asks if they want to forward ALL files from this channel and prompts for the Target channel ID."""
     fwd_cid, fwd_title, fwd_mid = _extract_forwarded_channel_post(message)
     if not fwd_cid or not fwd_mid:
         return
-    src_raw = (await get_bot_setting("autoforward_source_id", "")).strip()
-    tgt_raw = (await get_bot_setting("autoforward_target_id", "")).strip()
-    if not src_raw:
-        await message.answer(
-            f"<b>🔀 {fmt('CHANNEL POST DETECTED')}</b>\n{DIVIDER}\n"
-            f"Channel: <b>{escape(fwd_title)}</b> (<code>{fwd_cid}</code>)\n"
-            f"Post ID: <code>{fwd_mid}</code>\n\n"
-            f"<i>Set your 1st & 2nd channels first:</i>\n"
-            f"• <code>/setsource {fwd_cid}</code> (1st — Old Files Channel)\n"
-            f"• <code>/settarget -100...</code> (2nd — Target Channel)"
-        )
-        return
-    if str(fwd_cid) != src_raw:
-        await message.answer(
-            f"<b>ℹ️ Forwarded post is from a different channel.</b>\n"
-            f"Channel: <b>{escape(fwd_title)}</b> (<code>{fwd_cid}</code>) · Post ID: <code>{fwd_mid}</code>\n"
-            f"Current 1st Source: <code>{escape(src_raw)}</code>\n\n"
-            f"<i>To switch Source to this channel:</i> <code>/setsource {fwd_cid}</code>"
-        )
-        return
-    if not tgt_raw or tgt_raw == src_raw:
-        await message.answer(
-            f"<b>⚠️ Source channel matched, but 2nd Target channel is not set!</b>\n"
-            f"Connect Target first: <code>/settarget -100...</code>"
-        )
-        return
-    src_title = (await get_bot_setting("autoforward_source_title", fwd_title)).strip()
-    tgt_title = (await get_bot_setting("autoforward_target_title", tgt_raw)).strip()
+    uid = message.from_user.id
+    _PENDING_AF_WIZARD[uid] = {
+        "src_id": str(fwd_cid),
+        "src_title": fwd_title,
+        "src_uname": "",
+        "start_id": 1,
+        "last_mid": int(fwd_mid),
+        "from_link": False,
+    }
+    logger.info("AF wizard Step 1: owner=%s forwarded from src=%s (%s) post_id=%s", uid, fwd_cid, fwd_title, fwd_mid)
+    saved_tgt_id = (await get_bot_setting("autoforward_target_id", "")).strip()
+    saved_tgt_title = (await get_bot_setting("autoforward_target_title", saved_tgt_id)).strip()
     hide_sender = (await get_bot_setting("autoforward_hide_sender", "1")).strip() != "0"
-    mode_lbl = "Hide Sender ON (Copy Mode — No Forward Tag)" if hide_sender else "Forward Tag ON"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
+    mode_lbl = "Hide Sender ON (Copy Mode)" if hide_sender else "Forward Tag ON"
+    rows: list[list[InlineKeyboardButton]] = []
+    if saved_tgt_id and saved_tgt_id != str(fwd_cid):
+        rows.append([
             InlineKeyboardButton(
-                text=f"✅  Accept — Forward ALL (1 → {fwd_mid}+)",
-                callback_data=f"afold:all:{fwd_mid}",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text=f"▶️  From This File ({fwd_mid} → Latest)",
-                callback_data=f"afold:from:{fwd_mid}",
-            ),
-        ],
-        [
-            InlineKeyboardButton(text="❌  Cancel", callback_data="afold:cancel"),
-        ],
-    ])
+                text=f"✅  Yes, Forward ALL → {saved_tgt_title[:24]}",
+                callback_data=f"afold:use_saved:{fwd_mid}",
+            )
+        ])
+    rows.append([InlineKeyboardButton(text="❌  Cancel", callback_data="afold:cancel")])
+    saved_hint = (
+        f"\n• Tap <b>✅ Yes, Forward ALL → {escape(saved_tgt_title)}</b> above, <b>OR</b>"
+        if (saved_tgt_id and saved_tgt_id != str(fwd_cid))
+        else ""
+    )
     await message.answer(
-        f"<b>📦 {fmt('ACCEPT OLD FILES FORWARD?')}</b>\n{DIVIDER}\n"
-        f"<b>1️⃣  Source (Old Files):</b> <code>{escape(src_title)}</code>\n"
-        f"        <b>⬇️</b>\n"
-        f"<b>2️⃣  Target (Send To):</b> <code>{escape(tgt_title)}</code>\n\n"
+        f"<b>📦 {fmt('FORWARD ALL FILES FROM THIS CHANNEL?')}</b>\n{DIVIDER}\n"
+        f"<b>1️⃣  Source Channel:</b> <b>{escape(fwd_title)}</b> (<code>{fwd_cid}</code>)\n"
         f"<b>◈</b>  Detected Post ID: <code>{fwd_mid}</code>\n"
-        f"<b>◈</b>  Mode: <i>{mode_lbl}</i>\n"
-        f"<b>◈</b>  Order: <b>First file (1) → Last file ({fwd_mid}+) in exact order</b>\n\n"
-        f"<i>Tap <b>Accept</b> below to copy every old file without missing any (deleted gaps skipped automatically).</i>",
-        reply_markup=kb,
+        f"<b>◈</b>  Order: <b>First file (1) → Last file ({fwd_mid}+) in exact order</b>\n"
+        f"<b>◈</b>  Mode: <i>{mode_lbl}</i>\n\n"
+        f"<b>Next step:</b>{saved_hint}\n"
+        f"• <b>Send the Target Channel ID</b> (e.g. <code>-1001234567890</code>, <code>@channel</code>, or post link) where ALL files should be forwarded — <i>or forward any post from the Target channel!</i>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 
@@ -1663,6 +1930,7 @@ async def cb_afold_action(call: CallbackQuery) -> None:
         return
     data = call.data or ""
     if data == "afold:cancel":
+        _PENDING_AF_WIZARD.pop(call.from_user.id, None)
         await call.answer("Cancelled.")
         try:
             await call.message.edit_text("<i>❌ Old files forward cancelled.</i>")
@@ -1680,6 +1948,40 @@ async def cb_afold_action(call: CallbackQuery) -> None:
         await call.answer("Invalid action.", show_alert=True)
         return
     mode, mid = parts[1], int(parts[2])
+    if mode in ("use_saved", "use_saved_from", "use_saved_all"):
+        wiz = _PENDING_AF_WIZARD.get(call.from_user.id)
+        if not wiz:
+            await call.answer("Wizard expired — send the link or forward the file again.", show_alert=True)
+            return
+        tgt_raw = (await get_bot_setting("autoforward_target_id", "")).strip()
+        tgt_title = (await get_bot_setting("autoforward_target_title", tgt_raw)).strip()
+        tgt_uname = (await get_bot_setting("autoforward_target_uname", "")).strip()
+        if not tgt_raw:
+            await call.answer("No saved Target channel — send the Target ID in chat.", show_alert=True)
+            return
+        if mode == "use_saved_from":
+            eff_start, eff_end = int(wiz.get("start_id") or mid), None
+        elif mode == "use_saved_all":
+            eff_start, eff_end = 1, None
+        else:
+            eff_start, eff_end = 1, int(wiz.get("last_mid") or mid)
+        await call.answer("Accepted! Starting ordered copy...")
+        await _commit_and_start_wizard_forward(
+            call.bot,
+            call.message,
+            call.from_user.id,
+            wiz["src_id"],
+            wiz["src_title"],
+            wiz.get("src_uname", ""),
+            tgt_raw,
+            tgt_title,
+            tgt_uname,
+            int(wiz.get("last_mid") or mid),
+            edit_existing=True,
+            start_id=eff_start,
+            end_id=eff_end,
+        )
+        return
     src_raw = (await get_bot_setting("autoforward_source_id", "")).strip()
     tgt_raw = (await get_bot_setting("autoforward_target_id", "")).strip()
     if not src_raw or not tgt_raw or src_raw == tgt_raw:
